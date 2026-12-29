@@ -438,3 +438,93 @@ describe('RootsView', () => {
     });
   });
 });
+
+describe('Task 8 review regression tests', () => {
+  it('resets watch switch/pill and clears scan state when purging index via App', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /roots & scans/i }));
+
+    const watchSwitch = await screen.findByRole('switch', { name: /watch/i });
+    fireEvent.click(watchSwitch);
+    expect(await screen.findByText('Watching')).toBeInTheDocument();
+
+    const progressCb = vi.mocked(mockApi.scan.onProgress).mock.calls[0]?.[0];
+    expect(progressCb).toBeDefined();
+    progressCb!({
+      rootId: 1,
+      filesSeen: 10,
+      filesParsed: 5,
+      filesFallback: 0,
+      filesSkipped: 0,
+      filesFailed: 0,
+      bytesScanned: 2048,
+      currentFile: 'sessions/in-flight.jsonl',
+    });
+    expect((await screen.findAllByText('Scanning…')).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /purge index/i }));
+    fireEvent.click(screen.getByRole('button', { name: /confirm purge/i }));
+
+    await waitFor(() => {
+      expect(mockApi.roots.purgeAll).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Watch off')).toBeInTheDocument();
+      expect(screen.queryByText('Scanning…')).not.toBeInTheDocument();
+      expect(screen.getByRole('switch', { name: /watch/i })).toHaveAttribute(
+        'aria-checked',
+        'false',
+      );
+    });
+  });
+
+  it('clears Scanning indicator and surfaces error banner on worker error event', async () => {
+    render(<App />);
+
+    const progressCb = vi.mocked(mockApi.scan.onProgress).mock.calls[0]?.[0];
+    const watchCb = vi.mocked(mockApi.watch.onUpdate).mock.calls[0]?.[0];
+    expect(progressCb).toBeDefined();
+    expect(watchCb).toBeDefined();
+
+    progressCb!({
+      rootId: 1,
+      filesSeen: 5,
+      filesParsed: 1,
+      filesFallback: 0,
+      filesSkipped: 0,
+      filesFailed: 0,
+      bytesScanned: 512,
+      currentFile: 'sessions/x.jsonl',
+    });
+    expect(await screen.findByText('Scanning…')).toBeInTheDocument();
+
+    watchCb!({
+      type: 'error',
+      rootId: 0,
+      relPath: 'scan',
+      message: 'SQLITE_CORRUPT: disk image is malformed',
+    });
+
+    expect(
+      await screen.findByText(/SQLITE_CORRUPT: disk image is malformed/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Scanning…')).not.toBeInTheDocument();
+  });
+
+  it('expands bare Until date filter to end of day UTC', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.metrics.overview).toHaveBeenCalledWith({});
+    });
+
+    const untilInput = screen.getByLabelText(/until/i);
+    fireEvent.change(untilInput, { target: { value: '2026-12-28' } });
+
+    await waitFor(() => {
+      expect(mockApi.metrics.overview).toHaveBeenCalledWith(
+        expect.objectContaining({ until: '2026-12-28T23:59:59.999Z' }),
+      );
+    });
+    expect(untilInput).toHaveValue('2026-12-28');
+  });
+});

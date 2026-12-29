@@ -63,7 +63,7 @@ function createWorkerRuntime(): {
       emit({ type: 'scan_complete', reports });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      emit({ type: 'error', message, context: cmd.type });
+      emit({ type: 'error', message, context: 'scan' });
     } finally {
       if (activeAbort === controller) {
         activeAbort = null;

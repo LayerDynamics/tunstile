@@ -14,6 +14,7 @@ import {
 
 export interface RootsViewProps {
   onDataChanged: () => void;
+  onPurged?: (() => void) | undefined;
   scanProgress: ScanProgress | null;
   isScanning: boolean;
   watchEnabled: boolean;
@@ -36,6 +37,7 @@ const EXPORT_METRICS: MetricName[] = [
 
 export function RootsView({
   onDataChanged,
+  onPurged,
   scanProgress,
   isScanning,
   watchEnabled,
@@ -142,6 +144,7 @@ export function RootsView({
       setConfirmPurge(false);
       rootsState.reload();
       failuresState.reload();
+      onPurged?.();
       onDataChanged();
       setActionMessage('Purged local index database.');
     });

@@ -17,6 +17,7 @@ export function App() {
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [watchEnabled, setWatchEnabled] = useState(false);
+  const [workerError, setWorkerError] = useState<string | null>(null);
 
   const workspacesState = useWorkspaces(filters.providerId, refreshKey);
   const rootsState = useRoots(refreshKey);
@@ -24,13 +25,24 @@ export function App() {
   useEffect(() => {
     const offProgress = window.turnstile.scan.onProgress((progress) => {
       setIsScanning(true);
+      setWorkerError(null);
       setScanProgress(progress);
     });
     const offComplete = window.turnstile.scan.onComplete(() => {
       setIsScanning(false);
+      setWorkerError(null);
       setRefreshKey((k) => k + 1);
     });
-    const offWatch = window.turnstile.watch.onUpdate(() => {
+    const offWatch = window.turnstile.watch.onUpdate((event) => {
+      if (event.type === 'error') {
+        setIsScanning(false);
+        setScanProgress(null);
+        if (event.relPath === 'worker_exit') {
+          setWatchEnabled(false);
+        }
+        setWorkerError(event.message ?? 'Background worker encountered an error.');
+        return;
+      }
       setRefreshKey((k) => k + 1);
     });
 
@@ -40,6 +52,13 @@ export function App() {
       offWatch();
     };
   }, []);
+
+  const handlePurged = () => {
+    setWatchEnabled(false);
+    setIsScanning(false);
+    setScanProgress(null);
+    setWorkerError(null);
+  };
 
   const handleToggleWatch = async (enabled: boolean) => {
     const applied = await window.turnstile.watch.set(enabled);
@@ -142,6 +161,22 @@ export function App() {
         />
       )}
 
+      {workerError && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/40 bg-rose-950/50 px-6 py-2.5 text-xs text-rose-100"
+        >
+          <span>{workerError}</span>
+          <button
+            type="button"
+            onClick={() => setWorkerError(null)}
+            className="rounded border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <main className="scroll-thin flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-[1440px]">
           {activeTab === 'overview' && (
@@ -170,6 +205,7 @@ export function App() {
           {activeTab === 'roots' && (
             <RootsView
               onDataChanged={() => setRefreshKey((k) => k + 1)}
+              onPurged={handlePurged}
               scanProgress={scanProgress}
               isScanning={isScanning}
               watchEnabled={watchEnabled}

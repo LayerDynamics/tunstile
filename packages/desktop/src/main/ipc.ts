@@ -40,6 +40,8 @@ function isValidMetricName(name: string): name is MetricName {
   return (METRIC_NAMES as readonly string[]).includes(name);
 }
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 function sanitizeQueryFilters(input: unknown): QueryFilters {
   if (typeof input !== 'object' || input === null) {
     return {};
@@ -56,10 +58,12 @@ function sanitizeQueryFilters(input: unknown): QueryFilters {
     filters.rootId = raw.rootId;
   }
   if (typeof raw.since === 'string' && raw.since.trim().length > 0) {
-    filters.since = raw.since.trim();
+    const since = raw.since.trim();
+    filters.since = DATE_ONLY_RE.test(since) ? `${since}T00:00:00.000Z` : since;
   }
   if (typeof raw.until === 'string' && raw.until.trim().length > 0) {
-    filters.until = raw.until.trim();
+    const until = raw.until.trim();
+    filters.until = DATE_ONLY_RE.test(until) ? `${until}T23:59:59.999Z` : until;
   }
   return filters;
 }
@@ -116,6 +120,7 @@ export function registerIpcHandlers(options: {
 
   let worker: UtilityProcess | null = null;
   let watchEnabled = false;
+  const intentionalKills = new Set<UtilityProcess>();
 
   function broadcast(channel: string, payload: unknown): void {
     const win = options.getMainWindow();
@@ -151,21 +156,58 @@ export function registerIpcHandlers(options: {
           broadcast(IPC_CHANNELS.WATCH_UPDATE, {
             type: 'error',
             rootId: 0,
-            relPath: '',
+            relPath: event.context ?? 'scan',
             message: event.message,
           });
           break;
       }
     });
 
-    child.on('exit', () => {
+    child.on('exit', (code) => {
+      const wasIntentional = intentionalKills.delete(child);
       if (worker === child) {
         worker = null;
+      }
+      if (!wasIntentional) {
+        watchEnabled = false;
+        const message =
+          code !== 0
+            ? `Background worker exited unexpectedly (code ${code}).`
+            : 'Background worker exited unexpectedly.';
+        broadcast(IPC_CHANNELS.WATCH_UPDATE, {
+          type: 'error',
+          rootId: 0,
+          relPath: 'worker_exit',
+          message,
+        });
       }
     });
 
     worker = child;
     return child;
+  }
+
+  async function killWorkerAndWait(timeoutMs = 3000): Promise<void> {
+    const current = worker;
+    if (!current) {
+      return;
+    }
+    intentionalKills.add(current);
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (worker === current) {
+          worker = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      current.once('exit', done);
+      current.kill();
+    });
   }
 
   function sendToWorker(cmd: WorkerCommand): void {
@@ -242,12 +284,9 @@ export function registerIpcHandlers(options: {
     }
   });
 
-  handle(IPC_CHANNELS.ROOTS_PURGE_ALL, () => {
+  handle(IPC_CHANNELS.ROOTS_PURGE_ALL, async () => {
     watchEnabled = false;
-    if (worker) {
-      worker.postMessage({ type: 'set_watch', enabled: false } satisfies WorkerCommand);
-      worker.postMessage({ type: 'cancel_scan' } satisfies WorkerCommand);
-    }
+    await killWorkerAndWait();
     store.purgeAll();
   });
 
@@ -356,6 +395,7 @@ export function registerIpcHandlers(options: {
   return {
     dispose(): void {
       if (worker) {
+        intentionalKills.add(worker);
         worker.kill();
         worker = null;
       }

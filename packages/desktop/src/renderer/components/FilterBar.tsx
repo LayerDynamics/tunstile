@@ -7,6 +7,8 @@ export interface FilterBarProps {
   onChange: (next: QueryFilters) => void;
 }
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 export function FilterBar({ filters, providers, workspaces, onChange }: FilterBarProps) {
   const providerOptions = Array.from(new Set(['codex', ...providers])).sort();
 
@@ -24,8 +26,12 @@ export function FilterBar({ filters, providers, workspaces, onChange }: FilterBa
 
     if (providerId) next.providerId = providerId;
     if (workspaceId) next.workspaceId = workspaceId;
-    if (since) next.since = since;
-    if (until) next.until = until;
+    if (since) {
+      next.since = DATE_ONLY_RE.test(since) ? `${since}T00:00:00.000Z` : since;
+    }
+    if (until) {
+      next.until = DATE_ONLY_RE.test(until) ? `${until}T23:59:59.999Z` : until;
+    }
     if (filters.rootId !== undefined) next.rootId = filters.rootId;
 
     onChange(next);
