@@ -5,9 +5,9 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import {
-  AdapterRegistry,
-  CodexAdapter,
+  createDefaultRegistry,
   discoverAgentRoots,
+  enforceSecureFilePermissions,
   exportMetricsCsv,
   exportMetricsJson,
   getDefaultDbPath,
@@ -105,12 +105,6 @@ function buildQueryFilters(opts: FilterOptions): QueryFilters {
   return filters;
 }
 
-function createRegistry(): AdapterRegistry {
-  const registry = new AdapterRegistry();
-  registry.register(new CodexAdapter());
-  return registry;
-}
-
 async function withStore<T>(
   fn: (store: IndexStore, dbPath: string) => Promise<T> | T,
 ): Promise<T> {
@@ -120,6 +114,14 @@ async function withStore<T>(
     return await fn(store, dbPath);
   } finally {
     store.close();
+  }
+}
+
+function normalizeExistingPath(resolved: string): string {
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
   }
 }
 
@@ -135,7 +137,7 @@ async function ensureExistingDirOrPath(targetPath: string, requireDirectory = fa
   if (requireDirectory && !stat.isDirectory()) {
     throw new CliError(`Path is not a directory: ${resolved}`, 1);
   }
-  return resolved;
+  return normalizeExistingPath(resolved);
 }
 
 function waitForWatcherShutdown(watcher: RootWatcher): Promise<void> {
@@ -319,7 +321,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
         }
 
         await withStore(async (store) => {
-          const orchestrator = new ScanOrchestrator(store, createRegistry());
+          const orchestrator = new ScanOrchestrator(store, createDefaultRegistry());
           const reports: ScanReport[] = [];
           const scannedRootIds = new Set<number>();
 
@@ -332,7 +334,13 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           }
 
           if (opts.json) {
-            writeOut(`${JSON.stringify(reports, null, 2)}\n`);
+            if (opts.watch) {
+              for (const report of reports) {
+                writeOut(`${JSON.stringify(report)}\n`);
+              }
+            } else {
+              writeOut(`${JSON.stringify(reports, null, 2)}\n`);
+            }
           } else {
             writeOut(`${formatScanReports(reports)}\n`);
           }
@@ -372,7 +380,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
       let added: SourceRootRecord[] | undefined;
       if (opts.add && roots.length > 0) {
         added = await withStore(async (store) => {
-          const registry = createRegistry();
+          const registry = createDefaultRegistry();
           const records: SourceRootRecord[] = [];
           for (const rootPath of roots) {
             const provider = await registry.detectProvider(rootPath);
@@ -523,6 +531,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           const outPath = path.resolve(opts.out);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fs.writeFileSync(outPath, content, { encoding: 'utf8', mode: 0o600 });
+          enforceSecureFilePermissions(outPath);
           writeOut(`Exported ${format} to ${outPath}\n`);
         } else {
           writeOut(content);

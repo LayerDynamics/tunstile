@@ -46,8 +46,8 @@ export function DonutChart({
     );
   }
 
-  const radius = 58;
-  const strokeWidth = 18;
+  const strokeWidth = Math.max(8, Math.round(size * 0.12));
+  const radius = Math.max(12, Math.floor((size - strokeWidth) / 2 - 4));
   const center = size / 2;
   const circumference = 2 * Math.PI * radius;
 

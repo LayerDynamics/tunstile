@@ -118,6 +118,7 @@ describe('MetricsEngine (golden fixture integration)', () => {
         count: 3,
         successCount: 1,
         errorCount: 2,
+        incompleteCount: 0,
         successRatePct: 33.3,
         avgDurationMs: 700,
       },
@@ -126,6 +127,7 @@ describe('MetricsEngine (golden fixture integration)', () => {
         count: 1,
         successCount: 1,
         errorCount: 0,
+        incompleteCount: 0,
         successRatePct: 100,
         avgDurationMs: 300,
       },
@@ -401,6 +403,32 @@ describe('MetricsEngine (golden fixture integration)', () => {
     expect(capped!.session.tokensOut).toBe(fullDetail!.session.tokensOut);
     expect(capped!.session.tokensReasoning).toBe(fullDetail!.session.tokensReasoning);
     expect(capped!.session.costUsd).toBe(fullDetail!.session.costUsd);
+  });
+
+  it('excludes dangling/incomplete tool calls from successCount and successRatePct', () => {
+    const db = store.getRawDb();
+    const fileRow = db
+      .prepare('SELECT file_id AS fileId FROM sessions WHERE id = ?')
+      .get('sess1') as { fileId: number };
+
+    db.prepare(
+      `INSERT INTO tool_calls (file_id, event_id, session_id, call_id, tool_name, started_at, ended_at, duration_ms, exit_status, is_error, is_retry)
+       VALUES (?, NULL, 'sess1', 'dangling-1', 'shell', '2026-12-28T10:01:00.000Z', NULL, NULL, NULL, 0, 0)`,
+    ).run(fileRow.fileId);
+
+    const toolCalls = engine.query<ToolCallsMetric>('tool_calls', {}, { bypassCache: true }).value;
+    expect(toolCalls.total).toBe(5);
+    expect(toolCalls.successCount).toBe(2);
+    expect(toolCalls.errorCount).toBe(2);
+    expect(toolCalls.incompleteCount).toBe(1);
+    expect(toolCalls.successRatePct).toBe(40);
+
+    const shellRow = toolCalls.byTool.find((r) => r.toolName === 'shell')!;
+    expect(shellRow.count).toBe(4);
+    expect(shellRow.successCount).toBe(1);
+    expect(shellRow.errorCount).toBe(2);
+    expect(shellRow.incompleteCount).toBe(1);
+    expect(shellRow.successRatePct).toBe(25);
   });
 
   it('listParseFailures returns only parse_status = failed rows (not warnings on parsed/fallback)', () => {

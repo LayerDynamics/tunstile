@@ -20,6 +20,7 @@ import type { AdapterFileInput, ProviderAdapter } from './types.js';
 
 const BATCH_SIZE = 500;
 const MAX_WARNINGS = 100;
+const MAX_PENDING_CALLS = 10_000;
 const EXCERPT_READ_BYTES = 4096;
 const EXCERPT_MAX_CHARS = 512;
 
@@ -463,6 +464,7 @@ export class CodexAdapter implements ProviderAdapter {
     let sawUserMessage = false;
     let sawToolCall = false;
     let sawTruncatedFinalLine = false;
+    let lastLineWasOversized = false;
     let lastResponseItemType: string | null = null;
     let lastResponseItemRole: string | null = null;
 
@@ -510,12 +512,14 @@ export class CodexAdapter implements ProviderAdapter {
 
     for await (const line of streamJsonlLines(file.absPath)) {
       if (line.error || !line.parsed) {
+        lastLineWasOversized = line.error === 'line_exceeds_max_bytes';
         if (line.error === 'truncated_json') {
           sawTruncatedFinalLine = true;
         }
         pushWarning(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
         continue;
       }
+      lastLineWasOversized = false;
 
       const rec = line.parsed;
       const lineTs = parseTimestamp(rec.timestamp);
@@ -588,6 +592,30 @@ export class CodexAdapter implements ProviderAdapter {
           const callId = asNonEmptyString(payload.call_id);
           const toolName = asNonEmptyString(payload.name) ?? 'unknown';
           const key = callId ?? `unkeyed:${ordinal}`;
+          if (pendingCalls.size >= MAX_PENDING_CALLS && !pendingCalls.has(key)) {
+            const oldestKey = pendingCalls.keys().next().value;
+            if (oldestKey !== undefined) {
+              const evicted = pendingCalls.get(oldestKey)!;
+              pendingCalls.delete(oldestKey);
+              sessionIdLocked = true;
+              toolCalls.push({
+                fileId: file.fileId,
+                eventId: null,
+                sessionId,
+                callId: evicted.callId,
+                toolName: evicted.toolName,
+                startedAt: evicted.startedAt,
+                endedAt: null,
+                durationMs: null,
+                exitStatus: null,
+                isError: false,
+                isRetry: false,
+              });
+              pushWarning(
+                `line ${line.lineNumber}: pending tool call cap (${MAX_PENDING_CALLS}) exceeded; flushed oldest unmatched call`,
+              );
+            }
+          }
           pendingCalls.set(key, {
             callId,
             toolName,
@@ -735,6 +763,10 @@ export class CodexAdapter implements ProviderAdapter {
         usage = [];
         warnings = [];
       }
+    }
+
+    if (lastLineWasOversized) {
+      sawTruncatedFinalLine = true;
     }
 
     const unmatchedCount = pendingCalls.size;

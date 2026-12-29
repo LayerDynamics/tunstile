@@ -1,3 +1,4 @@
+import { CodexAdapter } from './codex.js';
 import { GenericAdapter } from './generic.js';
 import type { ProviderAdapter } from './types.js';
 
@@ -41,4 +42,14 @@ export class AdapterRegistry {
   list(): ProviderAdapter[] {
     return [...this.adapters];
   }
+}
+
+/**
+ * Creates an AdapterRegistry pre-populated with all built-in provider adapters (Codex in v1)
+ * and the default GenericAdapter fallback.
+ */
+export function createDefaultRegistry(): AdapterRegistry {
+  const registry = new AdapterRegistry();
+  registry.register(new CodexAdapter());
+  return registry;
 }

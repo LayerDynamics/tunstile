@@ -2,6 +2,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+function nonEmpty(value: string | undefined): string | undefined {
+  return value !== undefined && value.length > 0 ? value : undefined;
+}
+
 /**
  * Resolves the platform-specific Turnstile data directory, honoring TURNSTILE_DATA_DIR when non-empty.
  */
@@ -9,17 +13,18 @@ export function getDataDir(
   env: Record<string, string | undefined> = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const override = env.TURNSTILE_DATA_DIR;
-  if (override !== undefined && override.length > 0) {
+  const override = nonEmpty(env.TURNSTILE_DATA_DIR);
+  if (override !== undefined) {
     return override;
   }
 
   if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA ?? path.win32.join(os.homedir(), 'AppData', 'Local');
+    const localAppData =
+      nonEmpty(env.LOCALAPPDATA) ?? path.win32.join(os.homedir(), 'AppData', 'Local');
     return path.win32.join(localAppData, 'turnstile');
   }
 
-  const home = env.HOME ?? os.homedir();
+  const home = nonEmpty(env.HOME) ?? os.homedir();
   return path.posix.join(home, '.turnstile');
 }
 

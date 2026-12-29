@@ -21,7 +21,7 @@ const AWS_KEY_REGEX = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const BEARER_TOKEN_REGEX = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
 const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 const GENERIC_SECRET_REGEX =
-  /((?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*["']?)([A-Za-z0-9_\-./+]{16,})(["']?)/gi;
+  /((?:api[_-]?key|secret|token|password|passwd)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([A-Za-z0-9_\-./+]{16,})((?:\\?["'])?)/gi;
 
 const SIMPLE_REDACTION_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [PEM_KEY_REGEX, '[REDACTED:PEM_KEY]'],

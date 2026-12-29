@@ -35,8 +35,10 @@ export function App() {
     });
     const offWatch = window.turnstile.watch.onUpdate((event) => {
       if (event.type === 'error') {
-        setIsScanning(false);
-        setScanProgress(null);
+        if (event.rootId === 0 && event.relPath !== 'set_watch') {
+          setIsScanning(false);
+          setScanProgress(null);
+        }
         if (event.relPath === 'worker_exit') {
           setWatchEnabled(false);
         }
@@ -61,8 +63,13 @@ export function App() {
   };
 
   const handleToggleWatch = async (enabled: boolean) => {
-    const applied = await window.turnstile.watch.set(enabled);
-    setWatchEnabled(applied);
+    try {
+      const applied = await window.turnstile.watch.set(enabled);
+      setWatchEnabled(applied);
+    } catch (err) {
+      setWatchEnabled(false);
+      setWorkerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSelectTab = (tab: ActiveTab) => {
@@ -204,6 +211,7 @@ export function App() {
 
           {activeTab === 'roots' && (
             <RootsView
+              filters={filters}
               onDataChanged={() => setRefreshKey((k) => k + 1)}
               onPurged={handlePurged}
               scanProgress={scanProgress}

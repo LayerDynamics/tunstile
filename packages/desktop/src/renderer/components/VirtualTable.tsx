@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type ReactNode, type UIEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type UIEvent } from 'react';
 
 export interface VirtualTableColumn<T> {
   key: string;
@@ -32,6 +32,7 @@ export function VirtualTable<T>({
   ariaLabel = 'Data table',
 }: VirtualTableProps<T>) {
   const [scrollTop, setScrollTop] = useState(0);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
 
   const safeRowHeight = Math.max(24, rowHeight);
   const safeViewportHeight = Math.max(safeRowHeight, viewportHeight);
@@ -39,6 +40,15 @@ export function VirtualTable<T>({
   const visibleCount = Math.ceil(safeViewportHeight / safeRowHeight);
   const maxScrollTop = Math.max(0, totalHeight - safeViewportHeight);
   const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+
+  useEffect(() => {
+    if (scrollTop > maxScrollTop) {
+      setScrollTop(maxScrollTop);
+      if (scrollerRef.current) {
+        scrollerRef.current.scrollTop = maxScrollTop;
+      }
+    }
+  }, [maxScrollTop, scrollTop]);
   const firstVisible = Math.floor(effectiveScrollTop / safeRowHeight);
   const startIdx = Math.max(0, firstVisible - overscan);
   const endIdx = Math.min(rows.length, firstVisible + visibleCount + overscan);
@@ -92,6 +102,7 @@ export function VirtualTable<T>({
         <div className="px-4 py-10 text-center text-xs text-slate-500">{emptyMessage}</div>
       ) : (
         <div
+          ref={scrollerRef}
           data-virtual-scroller="true"
           onScroll={handleScroll}
           className="scroll-thin relative overflow-y-auto"

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type {
   MetricName,
+  QueryFilters,
   ScanProgress,
 } from '../../shared/ipc-types.js';
 import { VirtualTable } from '../components/VirtualTable.js';
@@ -13,6 +14,7 @@ import {
 } from '../hooks/useMetrics.js';
 
 export interface RootsViewProps {
+  filters?: QueryFilters;
   onDataChanged: () => void;
   onPurged?: (() => void) | undefined;
   scanProgress: ScanProgress | null;
@@ -36,6 +38,7 @@ const EXPORT_METRICS: MetricName[] = [
 ];
 
 export function RootsView({
+  filters,
   onDataChanged,
   onPurged,
   scanProgress,
@@ -130,8 +133,15 @@ export function RootsView({
 
   const handleExport = (format: 'json' | 'csv') =>
     runAction(async () => {
+      const hasFilters = filters !== undefined && Object.keys(filters).length > 0;
       const result = await window.turnstile.export.save(
-        format === 'csv' ? { format: 'csv', metric: csvMetric } : { format: 'json' },
+        format === 'csv'
+          ? hasFilters
+            ? { format: 'csv', metric: csvMetric, filters }
+            : { format: 'csv', metric: csvMetric }
+          : hasFilters
+            ? { format: 'json', filters }
+            : { format: 'json' },
       );
       if (result.saved && result.path) {
         setActionMessage(`Exported ${format.toUpperCase()} to ${result.path}`);

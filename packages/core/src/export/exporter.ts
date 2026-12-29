@@ -145,12 +145,21 @@ export function exportMetricsCsv(
     case 'tool_calls': {
       const v = engine.query<ToolCallsMetric>(metric, normalizedFilters).value;
       return formatCsv(
-        ['toolName', 'count', 'successCount', 'errorCount', 'successRatePct', 'avgDurationMs'],
+        [
+          'toolName',
+          'count',
+          'successCount',
+          'errorCount',
+          'incompleteCount',
+          'successRatePct',
+          'avgDurationMs',
+        ],
         v.byTool.map((r) => [
           r.toolName,
           r.count,
           r.successCount,
           r.errorCount,
+          r.incompleteCount,
           r.successRatePct,
           r.avgDurationMs,
         ]),
@@ -186,8 +195,15 @@ export function exportMetricsCsv(
     case 'token_usage_and_cost': {
       const v = engine.query<TokenUsageAndCostMetric>(metric, normalizedFilters).value;
       return formatCsv(
-        ['model', 'tokensIn', 'tokensOut', 'costUsd'],
-        v.byModel.map((r) => [r.model, r.tokensIn, r.tokensOut, r.costUsd]),
+        ['model', 'tokensIn', 'tokensCachedIn', 'tokensOut', 'tokensReasoning', 'costUsd'],
+        v.byModel.map((r) => [
+          r.model,
+          r.tokensIn,
+          r.tokensCachedIn,
+          r.tokensOut,
+          r.tokensReasoning,
+          r.costUsd,
+        ]),
       );
     }
     case 'artifacts_per_session': {

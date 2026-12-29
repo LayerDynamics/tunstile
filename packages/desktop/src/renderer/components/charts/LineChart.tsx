@@ -184,6 +184,25 @@ export function LineChart({
           />
         )}
 
+        {secondaryData &&
+          secondaryData.map((pt, idx) => {
+            const cx = getX(idx, secondaryData.length);
+            const cy = getY(pt.value);
+            return (
+              <circle
+                key={`sec-${pt.label}-${idx}`}
+                cx={cx}
+                cy={cy}
+                r={secondaryData.length <= 20 ? 3 : 1.75}
+                fill={secondaryColor}
+              >
+                <title>
+                  {pt.label}: {valueFormatter(safeFinite(pt.value))}
+                </title>
+              </circle>
+            );
+          })}
+
         {data.map((pt, idx) => {
           const cx = getX(idx, data.length);
           const cy = getY(pt.value);
@@ -192,7 +211,7 @@ export function LineChart({
             idx === 0 ||
             idx === data.length - 1 ||
             idx % Math.ceil(data.length / 6) === 0;
-          const shortLabel = pt.label.length > 10 ? pt.label.slice(5, 10) : pt.label;
+          const shortLabel = pt.label.length >= 10 ? pt.label.slice(5, 10) : pt.label;
           return (
             <g key={`${pt.label}-${idx}`}>
               <circle cx={cx} cy={cy} r={data.length <= 20 ? 3.5 : 2} fill={color}>

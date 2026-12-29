@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  AdapterRegistry,
-  CodexAdapter,
+  createDefaultRegistry,
   discoverAgentRoots,
+  enforceSecureFilePermissions,
   exportMetricsCsv,
   exportMetricsJson,
   getDefaultDbPath,
@@ -82,7 +82,7 @@ function sanitizeListSessionsFilters(input: unknown): ListSessionsFilters {
       filters.outcome = raw.outcome;
     }
     if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
-      filters.limit = Math.min(Math.floor(raw.limit), 10000);
+      filters.limit = Math.min(Math.floor(raw.limit), 500);
     }
     if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
       filters.offset = Math.floor(raw.offset);
@@ -99,7 +99,7 @@ function sanitizeListParseFailuresFilters(input: unknown): ListParseFailuresFilt
       filters.rootId = raw.rootId;
     }
     if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
-      filters.limit = Math.min(Math.floor(raw.limit), 10000);
+      filters.limit = Math.min(Math.floor(raw.limit), 500);
     }
     if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
       filters.offset = Math.floor(raw.offset);
@@ -114,8 +114,7 @@ export function registerIpcHandlers(options: {
 }): IpcController {
   const dbPath = getDefaultDbPath();
   const store = new IndexStore(dbPath);
-  const registry = new AdapterRegistry();
-  registry.register(new CodexAdapter());
+  const registry = createDefaultRegistry();
   const engine = new MetricsEngine(store);
 
   let worker: UtilityProcess | null = null;
@@ -235,15 +234,21 @@ export function registerIpcHandlers(options: {
     if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
       throw new Error('Root path must be a non-empty string.');
     }
-    const resolved = path.resolve(rawPath.trim());
+    const resolvedInput = path.resolve(rawPath.trim());
     let stats: fs.Stats;
     try {
-      stats = fs.statSync(resolved);
+      stats = fs.statSync(resolvedInput);
     } catch {
-      throw new Error(`Directory not found: ${resolved}`);
+      throw new Error(`Directory not found: ${resolvedInput}`);
     }
     if (!stats.isDirectory()) {
-      throw new Error(`Path is not a directory: ${resolved}`);
+      throw new Error(`Path is not a directory: ${resolvedInput}`);
+    }
+    let resolved = resolvedInput;
+    try {
+      resolved = fs.realpathSync(resolvedInput);
+    } catch {
+      resolved = resolvedInput;
     }
     const adapter = await registry.detectProvider(resolved);
     store.upsertProvider({
@@ -279,7 +284,7 @@ export function registerIpcHandlers(options: {
       typeof rawParentDir === 'string' && rawParentDir.trim().length > 0
         ? path.resolve(rawParentDir.trim())
         : os.homedir();
-    return discoverAgentRoots(parentDir, { maxDepth: 3 });
+    return discoverAgentRoots(parentDir, { maxDepth: 5 });
   });
 
   handle(IPC_CHANNELS.ROOTS_REMOVE, async (rawRootId: unknown) => {
@@ -289,6 +294,9 @@ export function registerIpcHandlers(options: {
     const wasScanning = isScanning;
     if (isScanning || watchEnabled) {
       await killWorkerAndWait();
+    }
+    if (wasScanning) {
+      store.cancelRunningScanRuns();
     }
     store.removeRoot(rawRootId);
     if (wasScanning) {
@@ -381,12 +389,18 @@ export function registerIpcHandlers(options: {
 
   handle(IPC_CHANNELS.EXPORT_SAVE, async (rawOptions: unknown): Promise<ExportSaveResult> => {
     const opts = (rawOptions ?? {}) as ExportSaveOptions;
-    const format = opts.format === 'csv' ? 'csv' : 'json';
+    if (opts.format !== 'json' && opts.format !== 'csv') {
+      throw new Error(`Invalid export format: "${String(opts.format)}". Expected "json" or "csv".`);
+    }
+    const format = opts.format;
     const filters = sanitizeQueryFilters(opts.filters);
-    const metric: MetricName =
-      typeof opts.metric === 'string' && isValidMetricName(opts.metric)
-        ? opts.metric
-        : 'sessions_per_day';
+    let metric: MetricName = 'sessions_per_day';
+    if (opts.metric !== undefined) {
+      if (typeof opts.metric !== 'string' || !isValidMetricName(opts.metric)) {
+        throw new Error(`Unknown metric: "${String(opts.metric)}".`);
+      }
+      metric = opts.metric;
+    }
 
     const win = options.getMainWindow();
     const defaultName =
@@ -414,6 +428,7 @@ export function registerIpcHandlers(options: {
         : exportMetricsJson(engine, filters);
 
     fs.writeFileSync(result.filePath, content, { encoding: 'utf8', mode: 0o600 });
+    enforceSecureFilePermissions(result.filePath);
     return { saved: true, path: result.filePath };
   });
 
@@ -424,6 +439,7 @@ export function registerIpcHandlers(options: {
         worker.kill();
         worker = null;
       }
+      store.cancelRunningScanRuns();
       for (const channel of Object.values(IPC_CHANNELS)) {
         ipcMain.removeHandler(channel);
       }

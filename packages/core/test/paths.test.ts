@@ -53,11 +53,16 @@ describe('platform/paths', () => {
       ).toBe('C:\\Users\\dev\\AppData\\Local\\turnstile');
     });
 
-    it('falls back to os.homedir() when HOME or LOCALAPPDATA is unset', () => {
+    it('falls back to os.homedir() when HOME or LOCALAPPDATA is unset or empty', () => {
       const home = os.homedir();
       expect(getDataDir({}, 'darwin')).toBe(path.posix.join(home, '.turnstile'));
+      expect(getDataDir({ HOME: '' }, 'darwin')).toBe(path.posix.join(home, '.turnstile'));
       expect(getDataDir({}, 'linux')).toBe(path.posix.join(home, '.turnstile'));
+      expect(getDataDir({ HOME: '' }, 'linux')).toBe(path.posix.join(home, '.turnstile'));
       expect(getDataDir({}, 'win32')).toBe(
+        path.win32.join(path.win32.join(home, 'AppData', 'Local'), 'turnstile'),
+      );
+      expect(getDataDir({ LOCALAPPDATA: '' }, 'win32')).toBe(
         path.win32.join(path.win32.join(home, 'AppData', 'Local'), 'turnstile'),
       );
     });

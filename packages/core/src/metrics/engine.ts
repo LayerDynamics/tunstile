@@ -74,6 +74,7 @@ export interface ToolCallsByToolRow {
   count: number;
   successCount: number;
   errorCount: number;
+  incompleteCount: number;
   successRatePct: number;
   avgDurationMs: number | null;
 }
@@ -82,6 +83,7 @@ export interface ToolCallsMetric {
   total: number;
   successCount: number;
   errorCount: number;
+  incompleteCount: number;
   successRatePct: number;
   byTool: ToolCallsByToolRow[];
 }
@@ -100,7 +102,9 @@ export interface ErrorAndRetryRatesMetric {
 export interface TokenUsageByModelRow {
   model: string;
   tokensIn: number;
+  tokensCachedIn: number;
   tokensOut: number;
+  tokensReasoning: number;
   costUsd: number;
 }
 
@@ -117,6 +121,7 @@ export interface TokenUsageAndCostMetric {
   totalOut: number;
   totalReasoning: number;
   totalCostUsd: number;
+  unpricedUsageCount: number;
   byModel: TokenUsageByModelRow[];
   byDay: TokenUsageByDayRow[];
 }
@@ -656,8 +661,9 @@ export class MetricsEngine {
         `
         SELECT
           COUNT(*) AS total,
-          COALESCE(SUM(CASE WHEN tc.is_error = 0 THEN 1 ELSE 0 END), 0) AS successCount,
-          COALESCE(SUM(CASE WHEN tc.is_error = 1 THEN 1 ELSE 0 END), 0) AS errorCount
+          COALESCE(SUM(CASE WHEN tc.is_error = 0 AND (tc.ended_at IS NOT NULL OR tc.exit_status IS NOT NULL) THEN 1 ELSE 0 END), 0) AS successCount,
+          COALESCE(SUM(CASE WHEN tc.is_error = 1 THEN 1 ELSE 0 END), 0) AS errorCount,
+          COALESCE(SUM(CASE WHEN tc.is_error = 0 AND tc.ended_at IS NULL AND tc.exit_status IS NULL THEN 1 ELSE 0 END), 0) AS incompleteCount
         FROM tool_calls tc
         JOIN sessions s ON s.id = tc.session_id
         ${where.sql}
@@ -667,6 +673,7 @@ export class MetricsEngine {
       total: number;
       successCount: number;
       errorCount: number;
+      incompleteCount: number;
     };
 
     const byToolRows = this.db
@@ -675,8 +682,9 @@ export class MetricsEngine {
         SELECT
           tc.tool_name AS toolName,
           COUNT(*) AS count,
-          COALESCE(SUM(CASE WHEN tc.is_error = 0 THEN 1 ELSE 0 END), 0) AS successCount,
+          COALESCE(SUM(CASE WHEN tc.is_error = 0 AND (tc.ended_at IS NOT NULL OR tc.exit_status IS NOT NULL) THEN 1 ELSE 0 END), 0) AS successCount,
           COALESCE(SUM(CASE WHEN tc.is_error = 1 THEN 1 ELSE 0 END), 0) AS errorCount,
+          COALESCE(SUM(CASE WHEN tc.is_error = 0 AND tc.ended_at IS NULL AND tc.exit_status IS NULL THEN 1 ELSE 0 END), 0) AS incompleteCount,
           AVG(tc.duration_ms) AS avgDurationMs
         FROM tool_calls tc
         JOIN sessions s ON s.id = tc.session_id
@@ -690,27 +698,32 @@ export class MetricsEngine {
       count: number;
       successCount: number;
       errorCount: number;
+      incompleteCount: number;
       avgDurationMs: number | null;
     }>;
 
     const total = Number(summary.total);
     const successCount = Number(summary.successCount);
     const errorCount = Number(summary.errorCount);
+    const incompleteCount = Number(summary.incompleteCount);
 
     return {
       total,
       successCount,
       errorCount,
+      incompleteCount,
       successRatePct: roundPct(successCount, total),
       byTool: byToolRows.map((r) => {
         const count = Number(r.count);
         const toolSuccess = Number(r.successCount);
         const toolError = Number(r.errorCount);
+        const toolIncomplete = Number(r.incompleteCount);
         return {
           toolName: r.toolName,
           count,
           successCount: toolSuccess,
           errorCount: toolError,
+          incompleteCount: toolIncomplete,
           successRatePct: roundPct(toolSuccess, count),
           avgDurationMs: r.avgDurationMs === null ? null : Math.round(Number(r.avgDurationMs)),
         };
@@ -809,7 +822,8 @@ export class MetricsEngine {
           COALESCE(SUM(u.tokens_cached_in), 0) AS totalCachedIn,
           COALESCE(SUM(u.tokens_out), 0) AS totalOut,
           COALESCE(SUM(u.tokens_reasoning), 0) AS totalReasoning,
-          COALESCE(SUM(u.cost_usd), 0) AS totalCostUsd
+          COALESCE(SUM(u.cost_usd), 0) AS totalCostUsd,
+          COALESCE(SUM(CASE WHEN u.cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unpricedUsageCount
         FROM usage u
         JOIN sessions s ON s.id = u.session_id
         ${where.sql}
@@ -821,6 +835,7 @@ export class MetricsEngine {
       totalOut: number;
       totalReasoning: number;
       totalCostUsd: number;
+      unpricedUsageCount: number;
     };
 
     const byModelRows = this.db
@@ -829,7 +844,9 @@ export class MetricsEngine {
         SELECT
           COALESCE(u.model, s.model, 'unknown') AS model,
           COALESCE(SUM(u.tokens_in), 0) AS tokensIn,
+          COALESCE(SUM(u.tokens_cached_in), 0) AS tokensCachedIn,
           COALESCE(SUM(u.tokens_out), 0) AS tokensOut,
+          COALESCE(SUM(u.tokens_reasoning), 0) AS tokensReasoning,
           COALESCE(SUM(u.cost_usd), 0) AS costUsd
         FROM usage u
         JOIN sessions s ON s.id = u.session_id
@@ -839,6 +856,30 @@ export class MetricsEngine {
         `,
       )
       .all(...where.params) as TokenUsageByModelRow[];
+
+    const dayConditions: string[] = [];
+    const dayParams: unknown[] = [];
+    if (filters.providerId !== undefined) {
+      dayConditions.push('s.provider_id = ?');
+      dayParams.push(filters.providerId);
+    }
+    if (filters.workspaceId !== undefined) {
+      dayConditions.push('s.workspace_id = ?');
+      dayParams.push(filters.workspaceId);
+    }
+    if (filters.rootId !== undefined) {
+      dayConditions.push('s.root_id = ?');
+      dayParams.push(filters.rootId);
+    }
+    if (filters.since !== undefined) {
+      dayConditions.push('COALESCE(u.timestamp, s.started_at) >= ?');
+      dayParams.push(filters.since);
+    }
+    if (filters.until !== undefined) {
+      dayConditions.push('COALESCE(u.timestamp, s.started_at) <= ?');
+      dayParams.push(filters.until);
+    }
+    const dayWhereSql = dayConditions.length > 0 ? `WHERE ${dayConditions.join(' AND ')}` : '';
 
     const byDayRows = this.db
       .prepare(
@@ -850,12 +891,12 @@ export class MetricsEngine {
           COALESCE(SUM(u.cost_usd), 0) AS costUsd
         FROM usage u
         JOIN sessions s ON s.id = u.session_id
-        ${where.sql}
+        ${dayWhereSql}
         GROUP BY day
         ORDER BY day ASC
         `,
       )
-      .all(...where.params) as TokenUsageByDayRow[];
+      .all(...dayParams) as TokenUsageByDayRow[];
 
     return {
       totalIn: Number(totals.totalIn),
@@ -863,10 +904,13 @@ export class MetricsEngine {
       totalOut: Number(totals.totalOut),
       totalReasoning: Number(totals.totalReasoning),
       totalCostUsd: roundUsd(Number(totals.totalCostUsd)),
+      unpricedUsageCount: Number(totals.unpricedUsageCount),
       byModel: byModelRows.map((r) => ({
         model: r.model,
         tokensIn: Number(r.tokensIn),
+        tokensCachedIn: Number(r.tokensCachedIn),
         tokensOut: Number(r.tokensOut),
+        tokensReasoning: Number(r.tokensReasoning),
         costUsd: roundUsd(Number(r.costUsd)),
       })),
       byDay: byDayRows.map((r) => ({

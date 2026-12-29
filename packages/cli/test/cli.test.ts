@@ -404,10 +404,40 @@ describe('@turnstile/cli', () => {
 
     await runCli(['scan', FIXTURE_DIR], createCapturedIo().io);
     const outFile = path.join(tempDir, 'secure-export.json');
+    fs.writeFileSync(outFile, 'stale', { encoding: 'utf8', mode: 0o644 });
+    fs.chmodSync(outFile, 0o644);
     const cap = createCapturedIo();
     const code = await runCli(['export', '--format', 'json', '--out', outFile], cap.io);
     expect(code).toBe(0);
     const mode = fs.statSync(outFile).mode & 0o777;
     expect(mode).toBe(0o600);
+  });
+
+  it('emits valid NDJSON lines for scan --watch --json', async () => {
+    const beforeListeners = new Set(process.listeners('SIGTERM'));
+    const cap = createCapturedIo();
+    const watchPromise = runCli(['scan', FIXTURE_DIR, '--watch', '--json'], cap.io);
+
+    const deadline = Date.now() + 5000;
+    let addedListener: ((...args: unknown[]) => void) | undefined;
+    while (Date.now() < deadline) {
+      addedListener = process
+        .listeners('SIGTERM')
+        .find((fn) => !beforeListeners.has(fn)) as ((...args: unknown[]) => void) | undefined;
+      if (addedListener && cap.stdout.includes('\n')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    addedListener?.('SIGTERM');
+    const exitCode = await watchPromise;
+    expect(exitCode).toBe(0);
+    const lines = cap.stdout.trim().split('\n').filter((l) => l.length > 0);
+    expect(lines.length).toBeGreaterThanOrEqual(1);
+    for (const line of lines) {
+      const parsed = JSON.parse(line) as { providerId?: string };
+      expect(parsed.providerId).toBe('codex');
+    }
   });
 });

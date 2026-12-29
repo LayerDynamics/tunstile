@@ -35,19 +35,20 @@ flowchart TB
 - **File hashing (`hashFileStream`):** Streams files via `fs.createReadStream` with a default `chunkSize = 65536` (64 KiB).
 - **JSONL streaming (`packages/core/src/adapters/jsonl-stream.ts`):** Scans raw `Buffer` chunks for `0x0A` with `DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024` (4 MiB) and `DEFAULT_CHUNK_SIZE = 65536`. Oversized lines switch to `discarding` mode after retaining only the first `1024` bytes (`OVERSIZED_EXCERPT_BYTES`) as `rawExcerpt` and emit `error: 'line_exceeds_max_bytes'`. Truncated final lines emit `error: 'truncated_json'`; invalid mid-file lines emit `error: 'invalid_json'`.
 - **Excerpt reads (`packages/core/src/adapters/codex.ts`):** Streams at most `EXCERPT_READ_BYTES = 4096` bytes via `createReadStream`, then passes through `redactSecrets(..., 512)`.
-- **Batch persistence (`codex.ts`, `db/store.ts`):** Adapters flush `ExtractedFileBundle` batches every `BATCH_SIZE = 500` events plus an EOF flush. `CodexAdapter` caps warnings at `MAX_WARNINGS = 100` per file (plus a single overflow marker). `IndexStore.deleteFilesByRelPaths` deletes in chunks of `500` inside a transaction.
+- **Batch persistence (`codex.ts`, `db/store.ts`):** Adapters flush `ExtractedFileBundle` batches every `BATCH_SIZE = 500` events plus an EOF flush. `CodexAdapter` caps warnings at `MAX_WARNINGS = 100` per file (plus a single overflow marker) and caps `pendingCalls` at `MAX_PENDING_CALLS = 10_000` (evicting the oldest unmatched call as incomplete). `IndexStore.deleteFilesByRelPaths` deletes in chunks of `500` inside a transaction.
 - **SQLite aggregation & drill-down caps (`metrics/engine.ts`):** All 10 metrics aggregate in SQLite (CTEs, `GROUP BY`, `LAG`, `LIMIT 1 OFFSET ?` for percentiles). `listSessions`, `listParseFailures`, and `getSessionDetail` enforce `MAX_LIMIT = 500` (with uncapped SQL KPI totals on `getSessionDetail`).
 - **UI virtualization (`VirtualTable.tsx`):** Renders only the visible window (`overscan = 8`), clamping `scrollTop` when filtered row counts shrink.
 
 ## Incremental Rescans, Fault Isolation & Live Watching
 
-- **Incremental fast-path (`scanner/engine.ts`):** Skips unchanged non-failed files when `(size, mtimeMs)` match (zero file opens, zero hashing). When `mtimeMs` differs, computes stream SHA-256 and updates `mtime_ms` only if the digest matches.
+- **Incremental fast-path (`scanner/engine.ts`):** Skips unchanged non-failed files when `(size, mtimeMs, adapterId, adapterVersion)` match (zero file opens, zero hashing). When `mtimeMs` differs, computes stream SHA-256 and updates `mtime_ms` only if the digest matches and the adapter version matches. Root paths are normalized via `fs.realpathSync` (falling back to `path.resolve`).
+- **Duplicate `session_id` isolation (`db/store.ts`, `scanner/engine.ts`):** `sessions` upserts guard `ON CONFLICT(id) DO UPDATE ... WHERE sessions.file_id = excluded.file_id`. If a second file emits a `session_id` already owned by another `file_id`, `ScanOrchestrator` deterministically remaps it to `${id}#f${fileId}` across all child records and logs a redacted warning so neither file hijacks ownership or cascades deletes.
 - **Fault isolation & resume:** Per-file parse exceptions clear partial extracted rows and mark `parse_status = 'failed'` with a redacted/truncated `parse_error` (max `512` chars). `AbortSignal` finishes `scan_runs` with `status: 'cancelled'`, preserves already-committed files, and skips stale deletion pruning.
 - **Unreadable subtree protection:** Unreadable root (`relPath === ''`) sets `rootUnreadable = true` and skips inserting a `files` row or pruning. Unreadable subdirectories record prefixes so previously indexed descendants are protected from `stalePaths` deletion.
 - **Stub session validation:** If an adapter emits events/tool calls/usage before the end-of-file `SessionRecord`, `ScanOrchestrator` inserts a temporary placeholder session and verifies at EOF that every stubbed `sessionId` received a real `SessionRecord`; otherwise it throws and clears partial rows.
 - **Warnings persistence:** Deduplicated `chunk.warnings` (capped at `20` items, `512` chars, redacted) are stored in `files.parse_error` while keeping `parse_status` as `'parsed'`/`'fallback'`, so `listParseFailures` (`WHERE parse_status = 'failed'`) only returns hard failures.
-- **Worker serialization (`packages/desktop/src/worker/scan-worker.ts`):** `createWorkerController` serializes `scan_root`, `scan_all`, and `set_watch` on `commandQueue`. A new scan increments `scanGeneration`, aborts the active scan immediately, awaits `settleActiveScan()`, and suppresses progress/complete/error events from superseded generations. `cancel_scan` bypasses the queue to abort immediately.
-- **Destructive mutation safety (`packages/desktop/src/main/ipc.ts`):** `ROOTS_REMOVE` awaits `killWorkerAndWait()` whenever `isScanning || watchEnabled`, deletes the root, broadcasts `SCAN_COMPLETE` `[]` if a scan was killed, and restarts watch if enabled and roots remain. `ROOTS_PURGE_ALL` terminates and awaits the worker before calling `store.purgeAll()` (`VACUUM`).
+- **Worker serialization (`packages/desktop/src/worker/scan-worker.ts`, `scanner/watcher.ts`):** `createWorkerController` serializes `scan_root`, `scan_all`, and `set_watch` on `commandQueue`. Before a scan begins, it pauses `RootWatcher` (`stopWatch()`), awaits the full scan promise (`runPromise`), and resumes watching afterward if `watchEnabled` is true and no newer scan superseded it. A new scan increments `scanGeneration`, aborts the active scan immediately, awaits `settleActiveScan()`, and suppresses progress/complete/error events from superseded generations. `cancel_scan` bypasses the queue to abort immediately. `RootWatcher` uses a monotonic `watcherGeneration` guard so callbacks from a closing watcher never fire.
+- **Destructive mutation safety (`packages/desktop/src/main/ipc.ts`):** `ROOTS_REMOVE` awaits `killWorkerAndWait()` whenever `isScanning || watchEnabled`, marks any stuck `'running'` `scan_runs` as `'cancelled'`, deletes the root, broadcasts `SCAN_COMPLETE` `[]` if a scan was killed, and restarts watch if enabled and roots remain. `ROOTS_PURGE_ALL` terminates and awaits the worker before calling `store.purgeAll()` (`VACUUM`). `dispose()` also calls `store.cancelRunningScanRuns()`.
 
 ## Security & Privacy Model
 
@@ -55,7 +56,7 @@ flowchart TB
 - **Local storage permissions (`platform/paths.ts`, `db/store.ts`, `main/ipc.ts`, `cli/src/cli.ts`):**
   - Data dir: `TURNSTILE_DATA_DIR` override; else `%LOCALAPPDATA%\turnstile` on `win32`; else `$HOME/.turnstile` on POSIX. Enforced `0o700` via `ensureSecureDataDir`.
   - SQLite DB (`turnstile.db`) and sidecars (`-wal`, `-shm`): enforced `0o600` on open, close, and post-`VACUUM` in `purgeAll()`.
-  - Exported JSON/CSV files (CLI `--out` and desktop `export:save`): written with `{ encoding: 'utf8', mode: 0o600 }`.
+  - Exported JSON/CSV files (CLI `--out` and desktop `export:save`): written with `{ encoding: 'utf8', mode: 0o600 }` followed by `enforceSecureFilePermissions(outPath)` so overwriting preexisting wider-permission files tightens mode to `0o600`.
 - **Sensitive filenames (`security/redact.ts`):** `isSensitiveFilename` skips content reads for case-insensitive basenames matching `auth.json`, `.env`, `.env.*`, `credentials.json`, `credentials.*.json`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`.
 - **Secret redaction rules (applied in order before truncation to `maxExcerptLen = 512`):**
   1. Closed PEM private key (`BEGIN (?:[A-Z ]+ )?PRIVATE KEY ... END ... PRIVATE KEY`) → `[REDACTED:PEM_KEY]`
@@ -66,11 +67,12 @@ flowchart TB
   6. AWS access key ID (`(?:AKIA|ASIA)[0-9A-Z]{16}`) → `[REDACTED:AWS_KEY]`
   7. Bearer token (`Bearer ...`) → `Bearer [REDACTED:TOKEN]`
   8. JWT (`eyJ... . ... . ...`) → `[REDACTED:JWT]`
-  9. Generic assignment (`api_key|secret|token|password|passwd`) → `$1[REDACTED:SECRET]$3`
+  9. Generic assignment (`api_key|secret|token|password|passwd`, supporting plain, JSON-quoted, and double-escaped `\"` keys/values) → `$1[REDACTED:SECRET]$3`
 - **Electron hardening (`packages/desktop/src/main/index.ts`):**
   - `webPreferences`: `{ preload: '../preload/index.cjs', contextIsolation: true, nodeIntegration: false, sandbox: true }`.
   - `CSP_HEADER`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`.
-  - `isAllowedRequestUrl`: allows `file://`, `devtools://`, `data:`, and (only when `VITE_DEV_SERVER_URL` is set) `http://localhost:5173/`. All other requests are cancelled in `webRequest.onBeforeRequest`.
+  - `isAllowedRequestUrl`: allows `file://`, `devtools://`, `data:`, and (only when `VITE_DEV_SERVER_URL` is set) `http://localhost:5173/` and `ws://localhost:5173/` for Vite HMR. All other requests are cancelled in `webRequest.onBeforeRequest`.
+  - `setPermissionRequestHandler` denies all browser permission requests (`camera`, `mic`, `geolocation`, etc.).
   - `setWindowOpenHandler` returns `{ action: 'deny' }`; `will-navigate` blocks disallowed URLs.
 
 ## UI Architecture & Styling (§2.3, §3.2)

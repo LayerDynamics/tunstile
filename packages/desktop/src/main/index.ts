@@ -17,7 +17,7 @@ export function isAllowedRequestUrl(url: string, isDevMode: boolean): boolean {
   ) {
     return true;
   }
-  if (isDevMode && url.startsWith('http://localhost:5173/')) {
+  if (isDevMode && (url.startsWith('http://localhost:5173/') || url.startsWith('ws://localhost:5173/'))) {
     return true;
   }
   return false;
@@ -46,6 +46,11 @@ function installSecurityPolicies(): void {
   // FR-17: block all outbound network traffic from renderer/session.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     callback({ cancel: !isAllowedRequestUrl(details.url, isDevMode) });
+  });
+
+  // Deny all browser permission requests (camera, mic, geolocation, notifications, etc.).
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
   });
 }
 

@@ -25,6 +25,7 @@ export class RootWatcher {
   private roots: NormalizedRoot[] = [];
   private readonly queues = new Map<string, Promise<void>>();
   private stopped = false;
+  private watcherGeneration = 0;
 
   constructor(
     private readonly store: IndexStore,
@@ -45,12 +46,12 @@ export class RootWatcher {
     return null;
   }
 
-  private enqueue(key: string, task: () => Promise<void>): void {
+  private enqueue(key: string, myGen: number, task: () => Promise<void>): void {
     const prev = this.queues.get(key) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(async () => {
-        if (this.stopped) {
+        if (this.stopped || myGen !== this.watcherGeneration) {
           return;
         }
         await task();
@@ -64,6 +65,9 @@ export class RootWatcher {
   }
 
   start(roots: SourceRootRecord[], onUpdate: (ev: WatchUpdateEvent) => void): void {
+    this.watcherGeneration += 1;
+    const myGen = this.watcherGeneration;
+
     if (this.watcher) {
       const previous = this.watcher;
       this.watcher = null;
@@ -92,19 +96,22 @@ export class RootWatcher {
     );
 
     const handleUpsert = (absPath: string): void => {
+      if (this.stopped || myGen !== this.watcherGeneration) {
+        return;
+      }
       const match = this.resolveRoot(absPath);
       if (!match) {
         return;
       }
       const key = `${match.root.id}:${match.relPath}`;
-      this.enqueue(key, async () => {
+      this.enqueue(key, myGen, async () => {
         try {
           const status = await this.orchestrator.scanSingleFile(
             match.root.id,
             match.root.absPath,
             absPath,
           );
-          if (this.stopped) {
+          if (this.stopped || myGen !== this.watcherGeneration) {
             return;
           }
           if (status === 'parsed' || status === 'fallback') {
@@ -122,7 +129,7 @@ export class RootWatcher {
             });
           }
         } catch (err) {
-          if (this.stopped) {
+          if (this.stopped || myGen !== this.watcherGeneration) {
             return;
           }
           onUpdate({
@@ -136,15 +143,18 @@ export class RootWatcher {
     };
 
     const handleUnlink = (absPath: string): void => {
+      if (this.stopped || myGen !== this.watcherGeneration) {
+        return;
+      }
       const match = this.resolveRoot(absPath);
       if (!match) {
         return;
       }
       const key = `${match.root.id}:${match.relPath}`;
-      this.enqueue(key, async () => {
+      this.enqueue(key, myGen, async () => {
         try {
           const deleted = this.store.deleteFilesByRelPaths(match.root.id, [match.relPath]);
-          if (this.stopped) {
+          if (this.stopped || myGen !== this.watcherGeneration) {
             return;
           }
           if (deleted > 0) {
@@ -155,7 +165,7 @@ export class RootWatcher {
             });
           }
         } catch (err) {
-          if (this.stopped) {
+          if (this.stopped || myGen !== this.watcherGeneration) {
             return;
           }
           onUpdate({
@@ -172,7 +182,7 @@ export class RootWatcher {
     watcher.on('change', handleUpsert);
     watcher.on('unlink', handleUnlink);
     watcher.on('error', (err) => {
-      if (this.stopped) {
+      if (this.stopped || myGen !== this.watcherGeneration) {
         return;
       }
       onUpdate({
@@ -187,6 +197,7 @@ export class RootWatcher {
   }
 
   async stop(): Promise<void> {
+    this.watcherGeneration += 1;
     this.stopped = true;
     const active = this.watcher;
     this.watcher = null;

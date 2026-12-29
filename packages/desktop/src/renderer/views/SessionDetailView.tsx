@@ -109,7 +109,9 @@ export function SessionDetailView({ sessionId, onBack }: SessionDetailViewProps)
           </div>
 
           <section className="space-y-2.5">
-            {data.totals.truncated && (
+            {(data.events.length < data.totals.events ||
+              data.toolCalls.length < data.totals.toolCalls ||
+              data.artifacts.length < data.totals.artifacts) && (
               <div
                 role="status"
                 className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-3.5 py-2 text-xs text-amber-200"
@@ -117,7 +119,6 @@ export function SessionDetailView({ sessionId, onBack }: SessionDetailViewProps)
                 Showing first rows for this session to keep memory bounded (
                 {data.events.length} of {data.totals.events} events,{' '}
                 {data.toolCalls.length} of {data.totals.toolCalls} tool calls,{' '}
-                {data.usage.length} of {data.totals.usage} usage records,{' '}
                 {data.artifacts.length} of {data.totals.artifacts} artifacts). KPI totals above
                 reflect the full session.
               </div>

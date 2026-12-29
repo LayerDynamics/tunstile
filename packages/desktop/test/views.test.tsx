@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => {
@@ -46,7 +46,17 @@ const sampleOverview: OverviewSummary = {
     totalOut: 40000,
     totalReasoning: 5000,
     totalCostUsd: 3.45,
-    byModel: [{ model: 'gpt-5', tokensIn: 120000, tokensOut: 40000, costUsd: 3.45 }],
+    unpricedUsageCount: 0,
+    byModel: [
+      {
+        model: 'gpt-5',
+        tokensIn: 120000,
+        tokensCachedIn: 30000,
+        tokensOut: 40000,
+        tokensReasoning: 5000,
+        costUsd: 3.45,
+      },
+    ],
     byDay: [
       { day: '2026-12-27', tokensIn: 50000, tokensOut: 15000, costUsd: 1.45 },
       { day: '2026-12-28', tokensIn: 70000, tokensOut: 25000, costUsd: 2.0 },
@@ -56,6 +66,7 @@ const sampleOverview: OverviewSummary = {
     total: 100,
     successCount: 92,
     errorCount: 8,
+    incompleteCount: 0,
     successRatePct: 92,
     byTool: [
       {
@@ -63,6 +74,7 @@ const sampleOverview: OverviewSummary = {
         count: 60,
         successCount: 54,
         errorCount: 6,
+        incompleteCount: 0,
         successRatePct: 90,
         avgDurationMs: 420,
       },
@@ -71,6 +83,7 @@ const sampleOverview: OverviewSummary = {
         count: 40,
         successCount: 38,
         errorCount: 2,
+        incompleteCount: 0,
         successRatePct: 95,
         avgDurationMs: 110,
       },
@@ -605,6 +618,57 @@ describe('Task 8 review regression tests', () => {
     fireEvent.click(await screen.findByText('sess-alpha-001'));
 
     expect(await screen.findByRole('status')).toHaveTextContent(/1 of 1200 events/i);
+    expect(screen.getByRole('status')).not.toHaveTextContent(/usage records/i);
     expect(screen.getByText(/Showing first 1 of 600/)).toBeInTheDocument();
+  });
+
+  it('keeps Scanning badge active when a watch file or set_watch error arrives during a scan', async () => {
+    let progressCb: ((p: unknown) => void) | undefined;
+    let watchCb: ((e: unknown) => void) | undefined;
+    mockApi.scan.onProgress = vi.fn((cb) => {
+      progressCb = cb;
+      return () => undefined;
+    });
+    mockApi.watch.onUpdate = vi.fn((cb) => {
+      watchCb = cb;
+      return () => undefined;
+    });
+
+    render(<App />);
+    act(() => {
+      progressCb?.({
+        rootId: 1,
+        filesSeen: 5,
+        filesParsed: 4,
+        filesFallback: 0,
+        filesSkipped: 1,
+        filesFailed: 0,
+        bytesScanned: 1024,
+        currentFile: 'rollout.jsonl',
+      });
+    });
+    expect(screen.getByText(/Scanning…/i)).toBeInTheDocument();
+
+    act(() => {
+      watchCb?.({
+        type: 'error',
+        rootId: 1,
+        relPath: 'bad.jsonl',
+        message: 'Transient watch parse error',
+      });
+    });
+    expect(screen.getByText(/Scanning…/i)).toBeInTheDocument();
+    expect(screen.getByText(/Transient watch parse error/i)).toBeInTheDocument();
+
+    act(() => {
+      watchCb?.({
+        type: 'error',
+        rootId: 0,
+        relPath: 'set_watch',
+        message: 'Watcher restart failed',
+      });
+    });
+    expect(screen.getByText(/Scanning…/i)).toBeInTheDocument();
+    expect(screen.getByText(/Watcher restart failed/i)).toBeInTheDocument();
   });
 });

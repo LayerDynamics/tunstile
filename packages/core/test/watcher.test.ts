@@ -68,7 +68,7 @@ describe('scanner/RootWatcher', () => {
     const orchestrator = new ScanOrchestrator(store, registry);
 
     await orchestrator.scanRoot(rootDir);
-    const root = store.getRootByPath(path.resolve(rootDir))!;
+    const root = store.getRootByPath(fs.realpathSync(rootDir))!;
     const rolloutRel = store
       .listFilePathsForRoot(root.id)
       .find((rel) => rel.includes('rollout-'));

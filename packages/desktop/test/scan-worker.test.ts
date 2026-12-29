@@ -54,8 +54,10 @@ describe('scan-worker controller', () => {
       close: vi.fn(),
     });
 
-    await controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
-    expect(callOrder).toEqual(['start:/root-1']);
+    const firstCmdPromise = controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
+    await vi.waitFor(() => {
+      expect(callOrder).toEqual(['start:/root-1']);
+    });
 
     // Queue replacement scan while /root-1 is still active.
     const secondCmdPromise = controller.handleCommand({ type: 'scan_root', rootPath: '/root-2' });
@@ -64,13 +66,15 @@ describe('scan-worker controller', () => {
     expect(callOrder).toEqual(['start:/root-1']);
 
     resolveFirst(makeReport(1, 'cancelled'));
-    await secondCmdPromise;
+    await vi.waitFor(() => {
+      expect(callOrder).toEqual(['start:/root-1', 'start:/root-2']);
+    });
 
-    expect(callOrder).toEqual(['start:/root-1', 'start:/root-2']);
     // Aborted first scan must NOT have emitted scan_complete or error.
     expect(events).toEqual([]);
 
     resolveSecond(makeReport(2, 'completed'));
+    await Promise.all([firstCmdPromise, secondCmdPromise]);
     await controller.shutdown();
   });
 
@@ -100,49 +104,57 @@ describe('scan-worker controller', () => {
       close: vi.fn(),
     });
 
-    await controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
+    const firstCmd = controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
+    await vi.waitFor(() => {
+      expect(scanRoot).toHaveBeenCalledTimes(1);
+    });
     const secondCmd = controller.handleCommand({ type: 'scan_root', rootPath: '/root-2' });
     resolveFirst(makeReport(1, 'cancelled'));
-    await secondCmd;
+    await vi.waitFor(() => {
+      expect(scanRoot).toHaveBeenCalledTimes(2);
+    });
 
     expect(events).toHaveLength(0);
 
     resolveSecond(makeReport(2, 'completed'));
-    await vi.waitFor(() => {
-      expect(events).toHaveLength(1);
-    });
+    await Promise.all([firstCmd, secondCmd]);
+    expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       type: 'scan_complete',
       reports: [expect.objectContaining({ rootId: 2, status: 'completed' })],
     });
   });
 
-  it('serializes set_watch and allows cancel_scan to bypass the queue immediately', async () => {
+  it('pauses watcher during scan, serializes set_watch, and allows cancel_scan to bypass immediately', async () => {
     const events: WorkerEvent[] = [];
     const order: string[] = [];
-    let releaseFirstStop!: () => void;
+    let releaseScan!: () => void;
     let activeSignal!: AbortSignal;
-
-    const stopWatch = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          order.push('stop:start');
-          if (!releaseFirstStop) {
-            releaseFirstStop = () => {
-              order.push('stop:end');
-              resolve();
-            };
-          } else {
-            order.push('stop:end');
-            resolve();
-          }
-        }),
-    );
 
     const controller = createWorkerController({
       scanRoot: vi.fn((_path, options) => {
         activeSignal = options!.signal!;
-        return new Promise<ScanReport>(() => undefined);
+        order.push('scan:start');
+        return new Promise<ScanReport>((resolve) => {
+          releaseScan = () => {
+            order.push('scan:end');
+            resolve({
+              rootId: 1,
+              providerId: 'codex',
+              status: 'cancelled',
+              startedAt: '2026-12-29T00:00:00.000Z',
+              finishedAt: '2026-12-29T00:00:01.000Z',
+              durationMs: 1000,
+              filesSeen: 0,
+              filesParsed: 0,
+              filesFallback: 0,
+              filesFailed: 0,
+              filesSkipped: 0,
+              filesDeleted: 0,
+              bytesScanned: 0,
+            });
+          };
+        });
       }),
       scanAllRoots: vi.fn().mockResolvedValue([]),
       listRoots: vi.fn().mockReturnValue([
@@ -151,27 +163,34 @@ describe('scan-worker controller', () => {
       startWatch: vi.fn(() => {
         order.push('watch:start');
       }),
-      stopWatch,
+      stopWatch: vi.fn(async () => {
+        order.push('watch:stop');
+      }),
       emit: (ev) => events.push(ev),
       close: vi.fn(),
     });
 
-    await controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
-    const watch1 = controller.handleCommand({ type: 'set_watch', enabled: true });
-    const watch2 = controller.handleCommand({ type: 'set_watch', enabled: false });
-
-    // Only the first stopWatch should have begun.
+    const scanPromise = controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
     await vi.waitFor(() => {
-      expect(stopWatch).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['watch:stop', 'scan:start']);
     });
 
-    // cancel_scan must abort immediately without waiting for set_watch queue.
+    // set_watch must wait until the active scan finishes so watcher and scanner never race.
+    const watchOn = controller.handleCommand({ type: 'set_watch', enabled: true });
+    expect(order).toEqual(['watch:stop', 'scan:start']);
+
+    // cancel_scan bypasses commandQueue and aborts immediately.
     await controller.handleCommand({ type: 'cancel_scan' });
     expect(activeSignal.aborted).toBe(true);
 
-    releaseFirstStop();
-    await Promise.all([watch1, watch2]);
-    expect(order).toEqual(['stop:start', 'stop:end', 'watch:start', 'stop:start', 'stop:end']);
-    expect(events).toEqual([]);
+    releaseScan();
+    await Promise.all([scanPromise, watchOn]);
+    expect(order).toEqual(['watch:stop', 'scan:start', 'scan:end', 'watch:stop', 'watch:start']);
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'scan_complete',
+        reports: [expect.objectContaining({ status: 'cancelled' })],
+      }),
+    ]);
   });
 });

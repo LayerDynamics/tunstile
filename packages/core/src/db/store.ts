@@ -20,6 +20,8 @@ export interface FileFingerprint {
   mtimeMs: number;
   hash: string;
   parseStatus: ParseStatus;
+  adapterId: string;
+  adapterVersion: string;
 }
 
 /**
@@ -57,6 +59,8 @@ export class IndexStore {
   private readonly stmtStartScanRun: Database.Statement;
   private readonly stmtFinishScanRun: Database.Statement;
   private readonly stmtGetLatestScanReports: Database.Statement;
+  private readonly stmtGetSessionOwnerFileId: Database.Statement;
+  private readonly stmtCancelRunningScanRuns: Database.Statement;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -103,7 +107,14 @@ export class IndexStore {
     );
 
     this.stmtGetFileFingerprint = this.db.prepare(`
-      SELECT id, size, mtime_ms AS mtimeMs, hash, parse_status AS parseStatus
+      SELECT
+        id,
+        size,
+        mtime_ms AS mtimeMs,
+        hash,
+        parse_status AS parseStatus,
+        adapter_id AS adapterId,
+        adapter_version AS adapterVersion
       FROM files
       WHERE root_id = ? AND rel_path = ?
     `);
@@ -179,6 +190,7 @@ export class IndexStore {
         model = COALESCE(excluded.model, sessions.model),
         cli_version = COALESCE(excluded.cli_version, sessions.cli_version),
         originator = COALESCE(excluded.originator, sessions.originator)
+      WHERE sessions.file_id = excluded.file_id
     `);
 
     this.stmtInsertEvent = this.db.prepare(`
@@ -264,6 +276,14 @@ export class IndexStore {
       FROM scan_runs
       ORDER BY id DESC
       LIMIT ?
+    `);
+    this.stmtGetSessionOwnerFileId = this.db.prepare(
+      'SELECT file_id FROM sessions WHERE id = ?',
+    );
+    this.stmtCancelRunningScanRuns = this.db.prepare(`
+      UPDATE scan_runs
+      SET status = 'cancelled', finished_at = ?
+      WHERE status = 'running'
     `);
   }
 
@@ -486,6 +506,16 @@ export class IndexStore {
 
   getLatestScanReports(limit = 20): ScanReport[] {
     return this.stmtGetLatestScanReports.all(limit) as ScanReport[];
+  }
+
+  getSessionOwnerFileId(sessionId: string): number | null {
+    const row = this.stmtGetSessionOwnerFileId.pluck().get(sessionId) as number | undefined;
+    return row ?? null;
+  }
+
+  cancelRunningScanRuns(): number {
+    const result = this.stmtCancelRunningScanRuns.run(new Date().toISOString());
+    return result.changes;
   }
 
   purgeAll(): void {

@@ -1,6 +1,5 @@
 import {
-  AdapterRegistry,
-  CodexAdapter,
+  createDefaultRegistry,
   getDefaultDbPath,
   IndexStore,
   RootWatcher,
@@ -83,6 +82,9 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
         return;
       }
 
+      // Pause watcher while scanning so RootWatcher and ScanOrchestrator never write concurrently.
+      await deps.stopWatch();
+
       const controller = new AbortController();
       activeAbort = controller;
 
@@ -122,10 +124,19 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
             activeAbort = null;
             activeScanPromise = null;
           }
+          if (watchEnabled && myGen === scanGeneration) {
+            const roots = deps.listRoots();
+            if (roots.length > 0) {
+              deps.startWatch(roots, (event) => {
+                deps.emit({ type: 'watch_update', event });
+              });
+            }
+          }
         }
       })();
 
       activeScanPromise = runPromise;
+      await runPromise;
     });
   }
 
@@ -185,8 +196,7 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
 function createWorkerRuntime(emit: (event: WorkerEvent) => void): WorkerController {
   const dbPath = getDefaultDbPath();
   const store = new IndexStore(dbPath);
-  const registry = new AdapterRegistry();
-  registry.register(new CodexAdapter());
+  const registry = createDefaultRegistry();
   const orchestrator = new ScanOrchestrator(store, registry);
   const watcher = new RootWatcher(store, orchestrator);
 

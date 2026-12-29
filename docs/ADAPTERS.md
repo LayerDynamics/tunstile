@@ -84,5 +84,5 @@ export interface ProviderAdapter {
 1. Create `packages/core/src/adapters/<provider>.ts` implementing `ProviderAdapter`.
 2. Never call `fs.readFile` on data files — stream large files in chunks, cap excerpt reads, skip `isSensitiveFilename()` files, and pass every excerpt/warning through `redactSecrets(..., 512)`.
 3. Flush `ExtractedFileBundle` batches periodically (`<= 500` records) and emit the finalized `SessionRecord` on EOF.
-4. Register the adapter in `createRegistry()` (`packages/cli/src/cli.ts`), `packages/desktop/src/main/ipc.ts`, and `packages/desktop/src/worker/scan-worker.ts`.
+4. Register the adapter in `createDefaultRegistry()` (`packages/core/src/adapters/registry.ts`), which is shared by `@turnstile/cli`, `@turnstile/desktop` main IPC, and `scan-worker.ts`.
 5. Add a sanitized fixture under `fixtures/<provider>-sample/` and unit + golden-metric tests covering `detect`, `classify`, `canParse`, `parse`, secret redaction, and fallback coverage.

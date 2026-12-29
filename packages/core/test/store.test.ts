@@ -259,6 +259,8 @@ describe('db/IndexStore', () => {
       mtimeMs: 300,
       hash: 'h2',
       parseStatus: 'parsed',
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
     });
     expect(store.getFileFingerprint(root.id, 'missing.jsonl')).toBeUndefined();
 

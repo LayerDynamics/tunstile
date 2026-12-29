@@ -127,7 +127,7 @@ describe('scanner/ScanOrchestrator', () => {
       .get('auth.json') as { parseStatus: string; excerpt: string | null };
     expect(authRow).toEqual({ parseStatus: 'parsed', excerpt: '[REDACTED:AUTH_FILE]' });
 
-    expect(store.getRootByPath(path.resolve(rootDir))?.lastScanAt).toBe(report.finishedAt);
+    expect(store.getRootByPath(fs.realpathSync(rootDir))?.lastScanAt).toBe(report.finishedAt);
     expect(store.getLatestScanReports(1)[0]?.status).toBe('completed');
     expect(db.prepare('SELECT COUNT(*) FROM sessions').pluck().get()).toBeGreaterThan(0);
 
@@ -218,7 +218,7 @@ describe('scanner/ScanOrchestrator', () => {
     expect(sessionsBefore).toBeGreaterThan(0);
 
     const rolloutRel = store
-      .listFilePathsForRoot(store.getRootByPath(path.resolve(rootDir))!.id)
+      .listFilePathsForRoot(store.getRootByPath(fs.realpathSync(rootDir))!.id)
       .find((p) => p.includes('rollout-'));
     expect(rolloutRel).toBeDefined();
 
@@ -325,7 +325,7 @@ describe('scanner/ScanOrchestrator', () => {
       folderSignature: '.codex',
       adapterVersion: realCodex.schemaVersion,
     });
-    const rootRecord = store.addRoot(path.resolve(rootDir), 'codex');
+    const rootRecord = store.addRoot(fs.realpathSync(rootDir), 'codex');
     store.upsertFileMeta({
       rootId: rootRecord.id,
       relPath: 'should-not-prune.log',
@@ -391,7 +391,7 @@ describe('scanner/ScanOrchestrator', () => {
     const orchestrator = new ScanOrchestrator(store, makeRegistry());
 
     await orchestrator.scanRoot(rootDir);
-    const root = store.getRootByPath(path.resolve(rootDir))!;
+    const root = store.getRootByPath(fs.realpathSync(rootDir))!;
     const historyPath = path.join(rootDir, 'history.jsonl');
 
     // Unchanged -> skipped
@@ -622,7 +622,7 @@ describe('scanner/ScanOrchestrator', () => {
     const orchestrator = new ScanOrchestrator(store, makeRegistry());
 
     await orchestrator.scanRoot(rootDir);
-    const root = store.getRootByPath(path.resolve(rootDir))!;
+    const root = store.getRootByPath(fs.realpathSync(rootDir))!;
     const beforeRollouts = store
       .listFilePathsForRoot(root.id)
       .filter((p) => p.startsWith('sessions/2026/12/28/'));
@@ -729,5 +729,149 @@ describe('scanner/ScanOrchestrator', () => {
     // Deduplicated: should appear only once
     expect(row.parseError!.split('line 1: minor warning').length - 1).toBe(1);
     expect(row.parseError!.endsWith('…')).toBe(true);
+  });
+
+  it('scopes duplicate session_id across files without hijacking or cascading deletes', async () => {
+    const rootA = makeTempRoot(false);
+    const rootB = makeTempRoot(false);
+    fs.writeFileSync(path.join(rootA, 'a.jsonl'), 'a\n', 'utf8');
+    fs.writeFileSync(path.join(rootB, 'b.jsonl'), 'b\n', 'utf8');
+
+    const dupAdapter: ProviderAdapter = {
+      id: 'dup-provider',
+      name: 'Dup Provider',
+      folderSignature: '.dup',
+      schemaVersion: '1.0.0',
+      async detect() {
+        return true;
+      },
+      classify() {
+        return 'sessions';
+      },
+      canParse() {
+        return true;
+      },
+      async *parse(file: AdapterFileInput): AsyncGenerator<ExtractedFileBundle> {
+        yield {
+          workspaces: [],
+          sessions: [
+            {
+              id: 'shared-sess-id',
+              fileId: file.fileId,
+              rootId: file.rootId,
+              providerId: 'dup-provider',
+              workspaceId: null,
+              startedAt: '2026-12-28T10:00:00.000Z',
+              endedAt: '2026-12-28T10:01:00.000Z',
+              durationMs: 60000,
+              outcome: 'completed',
+              model: 'gpt-5.4',
+              cliVersion: '1.0',
+              originator: 'test',
+            },
+          ],
+          events: [
+            {
+              fileId: file.fileId,
+              sessionId: 'shared-sess-id',
+              ordinal: 0,
+              timestamp: '2026-12-28T10:00:00.000Z',
+              type: 'message',
+              payloadExcerpt: file.relPath,
+            },
+          ],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+        };
+      },
+    };
+
+    const registry = new AdapterRegistry();
+    registry.register(dupAdapter);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, registry);
+
+    const repA = await orchestrator.scanRoot(rootA);
+    const repB = await orchestrator.scanRoot(rootB);
+
+    const db = store.getRawDb();
+    const sessions = db
+      .prepare('SELECT id, file_id AS fileId, root_id AS rootId FROM sessions ORDER BY file_id ASC')
+      .all() as Array<{ id: string; fileId: number; rootId: number }>;
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]!.id).toBe('shared-sess-id');
+    expect(sessions[0]!.rootId).toBe(repA.rootId);
+    expect(sessions[1]!.id).toMatch(/^shared-sess-id#f\d+$/);
+    expect(sessions[1]!.rootId).toBe(repB.rootId);
+
+    // Deleting rootB must NOT remove rootA's session or events.
+    store.removeRoot(repB.rootId);
+    const remainingSessions = db
+      .prepare('SELECT id FROM sessions')
+      .pluck()
+      .all() as string[];
+    const remainingEvents = db
+      .prepare('SELECT payload_excerpt FROM events')
+      .pluck()
+      .all() as string[];
+    expect(remainingSessions).toEqual(['shared-sess-id']);
+    expect(remainingEvents).toEqual(['a.jsonl']);
+  });
+
+  it('re-parses unchanged files when adapter schemaVersion changes', async () => {
+    const rootDir = makeTempRoot(false);
+    fs.writeFileSync(path.join(rootDir, 'one.log'), 'hello', 'utf8');
+
+    let version = '1.0.0';
+    let parseCount = 0;
+    const versionedAdapter: ProviderAdapter = {
+      id: 'ver-provider',
+      name: 'Ver Provider',
+      folderSignature: '.ver',
+      get schemaVersion() {
+        return version;
+      },
+      async detect() {
+        return true;
+      },
+      classify() {
+        return 'logs';
+      },
+      canParse() {
+        return true;
+      },
+      async *parse(): AsyncGenerator<ExtractedFileBundle> {
+        parseCount += 1;
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          fileExcerpt: `v=${version}`,
+        };
+      },
+    };
+
+    const registry = new AdapterRegistry();
+    registry.register(versionedAdapter);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, registry);
+
+    const first = await orchestrator.scanRoot(rootDir);
+    expect(first.filesParsed).toBe(1);
+    expect(parseCount).toBe(1);
+
+    const sameVersion = await orchestrator.scanRoot(rootDir);
+    expect(sameVersion.filesSkipped).toBe(1);
+    expect(parseCount).toBe(1);
+
+    version = '1.1.0';
+    const bumped = await orchestrator.scanRoot(rootDir);
+    expect(bumped.filesParsed).toBe(1);
+    expect(bumped.filesSkipped).toBe(0);
+    expect(parseCount).toBe(2);
   });
 });

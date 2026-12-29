@@ -45,6 +45,15 @@ function toPosixRelPath(rootPath: string, absPath: string): string {
   return path.relative(rootPath, absPath).split(path.sep).join('/');
 }
 
+function normalizeRootPath(rootPath: string): string {
+  const resolved = path.resolve(rootPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /**
  * Incremental, resumable scan orchestrator that walks registered roots read-only,
  * skips unchanged files by `(size, mtimeMs)` and content SHA-256, isolates per-file
@@ -73,19 +82,63 @@ export class ScanOrchestrator {
       mtimeMs: number;
     },
     deferIfMissingHistorySession: boolean,
+    remappedSessionIds: Map<string, string>,
+    onCollisionWarning: (warning: string) => void,
   ): { bundle: ExtractedFileBundle; stubIds: string[] } | 'defer' {
-    const sessionsInChunk = new Set(chunk.sessions.map((s) => s.id));
+    const remapSessionId = (id: string, isSessionDefinition: boolean): string => {
+      const existing = remappedSessionIds.get(id);
+      if (existing !== undefined) {
+        return existing;
+      }
+      if (!isSessionDefinition) {
+        return id;
+      }
+      const owner = this.store.getSessionOwnerFileId(id);
+      if (owner !== null && owner !== meta.fileId) {
+        const scoped = `${id}#f${meta.fileId}`;
+        remappedSessionIds.set(id, scoped);
+        onCollisionWarning(
+          `Duplicate session_id "${id}" already owned by another file; scoped to "${scoped}"`,
+        );
+        return scoped;
+      }
+      return id;
+    };
+
+    // Remap any session definitions owned by another file first so child rows follow consistently.
+    const remappedSessions = chunk.sessions.map((s) => {
+      const mappedId = remapSessionId(s.id, true);
+      return mappedId === s.id ? s : { ...s, id: mappedId };
+    });
+
+    const mapRef = (id: string): string => remappedSessionIds.get(id) ?? id;
+    const remappedEventsInput = chunk.events.map((ev) =>
+      ev.sessionId === null ? ev : { ...ev, sessionId: mapRef(ev.sessionId) },
+    );
+    const remappedToolCallsInput = chunk.toolCalls.map((tc) => ({
+      ...tc,
+      sessionId: mapRef(tc.sessionId),
+    }));
+    const remappedUsageInput = chunk.usage.map((u) => ({
+      ...u,
+      sessionId: mapRef(u.sessionId),
+    }));
+    const remappedArtifactsInput = chunk.artifacts.map((a) =>
+      a.sessionId === null ? a : { ...a, sessionId: mapRef(a.sessionId) },
+    );
+
+    const sessionsInChunk = new Set(remappedSessions.map((s) => s.id));
     const hasSession = (id: string): boolean => sessionsInChunk.has(id) || this.sessionExists(id);
 
-    const hasMissingHistorySession = chunk.events.some(
+    const hasMissingHistorySession = remappedEventsInput.some(
       (ev) => ev.type === 'prompt_history' && ev.sessionId !== null && !hasSession(ev.sessionId),
     );
     const hasNonHistoryRecords =
-      chunk.sessions.length > 0 ||
-      chunk.toolCalls.length > 0 ||
-      chunk.usage.length > 0 ||
-      chunk.artifacts.length > 0 ||
-      chunk.events.some((ev) => ev.type !== 'prompt_history');
+      remappedSessions.length > 0 ||
+      remappedToolCallsInput.length > 0 ||
+      remappedUsageInput.length > 0 ||
+      remappedArtifactsInput.length > 0 ||
+      remappedEventsInput.some((ev) => ev.type !== 'prompt_history');
 
     if (deferIfMissingHistorySession && hasMissingHistorySession && !hasNonHistoryRecords) {
       return 'defer';
@@ -104,7 +157,7 @@ export class ScanOrchestrator {
     };
 
     const stubIds = new Set<string>();
-    const events = chunk.events.map((ev) => {
+    const events = remappedEventsInput.map((ev) => {
       if (ev.sessionId === null || hasSession(ev.sessionId)) {
         return ev;
       }
@@ -116,14 +169,14 @@ export class ScanOrchestrator {
       return ev;
     });
 
-    for (const tc of chunk.toolCalls) {
+    for (const tc of remappedToolCallsInput) {
       if (!hasSession(tc.sessionId)) {
         stubIds.add(tc.sessionId);
         noteTs(tc.sessionId, tc.startedAt ?? tc.endedAt);
       }
     }
 
-    for (const u of chunk.usage) {
+    for (const u of remappedUsageInput) {
       if (!hasSession(u.sessionId)) {
         stubIds.add(u.sessionId);
         noteTs(u.sessionId, u.timestamp);
@@ -131,7 +184,17 @@ export class ScanOrchestrator {
     }
 
     if (stubIds.size === 0 && !hasMissingHistorySession) {
-      return { bundle: chunk, stubIds: [] };
+      return {
+        bundle: {
+          ...chunk,
+          sessions: remappedSessions,
+          events,
+          toolCalls: remappedToolCallsInput,
+          usage: remappedUsageInput,
+          artifacts: remappedArtifactsInput,
+        },
+        stubIds: [],
+      };
     }
 
     const stubIdList = Array.from(stubIds);
@@ -153,8 +216,12 @@ export class ScanOrchestrator {
     return {
       bundle: {
         ...chunk,
-        sessions: stubSessions.length > 0 ? [...stubSessions, ...chunk.sessions] : chunk.sessions,
+        sessions:
+          stubSessions.length > 0 ? [...stubSessions, ...remappedSessions] : remappedSessions,
         events,
+        toolCalls: remappedToolCallsInput,
+        usage: remappedUsageInput,
+        artifacts: remappedArtifactsInput,
       },
       stubIds: stubIdList,
     };
@@ -237,35 +304,44 @@ export class ScanOrchestrator {
     let fileExcerpt: string | null = null;
     const stubbedSessionIds = new Set<string>();
     const realSessionIds = new Set<string>();
+    const remappedSessionIds = new Map<string, string>();
     const warnings: string[] = [];
     const seenWarnings = new Set<string>();
+
+    const recordWarning = (warning: string): void => {
+      if (warnings.length >= MAX_WARNING_ITEMS) {
+        return;
+      }
+      if (!seenWarnings.has(warning)) {
+        seenWarnings.add(warning);
+        warnings.push(warning);
+      }
+    };
 
     try {
       for await (const chunk of adapter.parse(input)) {
         signal?.throwIfAborted();
-        for (const session of chunk.sessions) {
-          realSessionIds.add(session.id);
-        }
         if (chunk.warnings && chunk.warnings.length > 0) {
           for (const warning of chunk.warnings) {
-            if (warnings.length >= MAX_WARNING_ITEMS) {
-              break;
-            }
-            if (!seenWarnings.has(warning)) {
-              seenWarnings.add(warning);
-              warnings.push(warning);
-            }
+            recordWarning(warning);
           }
         }
         const prepared = this.prepareChunkForInsert(
           chunk,
           { fileId, rootId, providerId: provider.id, mtimeMs: entry.mtimeMs },
           deferIfMissingHistorySession,
+          remappedSessionIds,
+          recordWarning,
         );
         if (prepared === 'defer') {
           this.store.clearFileExtractedData(fileId);
           this.store.deleteFilesByRelPaths(rootId, [entry.relPath]);
           return 'deferred';
+        }
+        for (const session of prepared.bundle.sessions) {
+          if (!prepared.stubIds.includes(session.id)) {
+            realSessionIds.add(session.id);
+          }
         }
         for (const id of prepared.stubIds) {
           stubbedSessionIds.add(id);
@@ -317,7 +393,7 @@ export class ScanOrchestrator {
   }
 
   async scanRoot(rootPath: string, options?: ScanRootOptions): Promise<ScanReport> {
-    const resolvedRoot = path.resolve(rootPath);
+    const resolvedRoot = normalizeRootPath(rootPath);
     const full = options?.full ?? false;
     const signal = options?.signal;
     const onProgress = options?.onProgress;
@@ -428,9 +504,17 @@ export class ScanOrchestrator {
         seenRelPaths.add(entry.relPath);
 
         const prev = this.store.getFileFingerprint(root.id, entry.relPath);
+        const expectedAdapter = provider.canParse(entry.relPath)
+          ? provider
+          : this.registry.getFallback();
+        const sameAdapter =
+          prev !== undefined &&
+          prev.adapterId === expectedAdapter.id &&
+          prev.adapterVersion === expectedAdapter.schemaVersion;
         if (
           !full &&
           prev &&
+          sameAdapter &&
           prev.size === entry.size &&
           prev.mtimeMs === entry.mtimeMs &&
           prev.parseStatus !== 'failed'
@@ -464,7 +548,7 @@ export class ScanOrchestrator {
           continue;
         }
 
-        if (!full && prev && prev.hash === hash && prev.parseStatus !== 'failed') {
+        if (!full && prev && sameAdapter && prev.hash === hash && prev.parseStatus !== 'failed') {
           bytesScanned += entry.size;
           this.store.updateFileMtime(prev.id, entry.mtimeMs);
           filesSkipped += 1;
@@ -602,8 +686,16 @@ export class ScanOrchestrator {
     }
 
     const prev = this.store.getFileFingerprint(rootId, relPath);
+    const expectedAdapter = provider.canParse(relPath)
+      ? provider
+      : this.registry.getFallback();
+    const sameAdapter =
+      prev !== undefined &&
+      prev.adapterId === expectedAdapter.id &&
+      prev.adapterVersion === expectedAdapter.schemaVersion;
     if (
       prev &&
+      sameAdapter &&
       prev.size === stat.size &&
       prev.mtimeMs === stat.mtimeMs &&
       prev.parseStatus !== 'failed'
@@ -629,7 +721,7 @@ export class ScanOrchestrator {
       return 'failed';
     }
 
-    if (prev && prev.hash === hash && prev.parseStatus !== 'failed') {
+    if (prev && sameAdapter && prev.hash === hash && prev.parseStatus !== 'failed') {
       this.store.updateFileMtime(prev.id, stat.mtimeMs);
       return 'skipped';
     }

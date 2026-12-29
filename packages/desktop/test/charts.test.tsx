@@ -65,11 +65,14 @@ describe('Custom SVG charts', () => {
           { label: '2026-12-27', value: 7 },
           { label: '2026-12-28', value: 2 },
         ]}
+        secondaryData={[{ label: '2026-12-26', value: 1 }]}
       />,
     );
     let svg = screen.getByRole('img', { name: 'Sessions per day' });
     expect(svg.tagName.toLowerCase()).toBe('svg');
     expect(svg.getAttribute('viewBox')).toBeTruthy();
+    expect(svg.textContent).toContain('12-26');
+    expect(svg.textContent).toContain('2026-12-26: 1');
     assertNoNaNInSvg(svg);
 
     rerender(
@@ -115,6 +118,21 @@ describe('Custom SVG charts', () => {
     let svg = screen.getByRole('img', { name: 'Outcome breakdown' });
     expect(svg.tagName.toLowerCase()).toBe('svg');
     expect(svg.getAttribute('viewBox')).toBeTruthy();
+    assertNoNaNInSvg(svg);
+
+    rerender(
+      <DonutChart
+        ariaLabel="Small donut"
+        size={80}
+        segments={[
+          { label: 'a', value: 5, color: '#10b981' },
+          { label: 'b', value: 5, color: '#f43f5e' },
+        ]}
+      />,
+    );
+    svg = screen.getByRole('img', { name: 'Small donut' });
+    const smallCircle = svg.querySelector('circle')!;
+    expect(Number(smallCircle.getAttribute('r')) + Number(smallCircle.getAttribute('stroke-width')) / 2).toBeLessThanOrEqual(40);
     assertNoNaNInSvg(svg);
 
     rerender(

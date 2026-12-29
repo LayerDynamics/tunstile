@@ -122,6 +122,32 @@ describe('security/redact', () => {
       expect(res.redactedCount).toBe(2);
     });
 
+    it('redacts JSON-quoted and double-escaped JSON secret keys', () => {
+      const plainJson = JSON.stringify({
+        api_key: 'aBcDeFgHiJkLmNoPqRsTuV12',
+        password: 'superSecretPassword12345',
+        client_secret: 'clientSecretValue12345678',
+        access_token: 'accessTokenValue123456789',
+      });
+      const res1 = redactSecrets(plainJson, 1024);
+      expect(res1.redactedCount).toBe(4);
+      expect(res1.text).not.toContain('aBcDeFgHiJkLmNoPqRsTuV12');
+      expect(res1.text).not.toContain('superSecretPassword12345');
+      expect(res1.text).not.toContain('clientSecretValue12345678');
+      expect(res1.text).not.toContain('accessTokenValue123456789');
+
+      const doubleEscaped = JSON.stringify({
+        arguments: JSON.stringify({
+          api_key: 'escapedApiKeyValue123456',
+          password: 'escapedPasswordVal123456',
+        }),
+      });
+      const res2 = redactSecrets(doubleEscaped, 1024);
+      expect(res2.redactedCount).toBe(2);
+      expect(res2.text).not.toContain('escapedApiKeyValue123456');
+      expect(res2.text).not.toContain('escapedPasswordVal123456');
+    });
+
     it('redacts Bearer tokens and standalone JWTs', () => {
       const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
       const res = redactSecrets(`Authorization: bearer abcDEF123456-_~+/== and jwt ${jwt}`);

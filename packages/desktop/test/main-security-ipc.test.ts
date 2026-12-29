@@ -134,12 +134,12 @@ describe('main/index security policies', () => {
     expect(isAllowedRequestUrl('ws://localhost:5173/', false)).toBe(false);
     expect(isAllowedRequestUrl('javascript:alert(1)', false)).toBe(false);
 
-    // Allowed localhost dev server only in dev mode
+    // Allowed localhost dev server (HTTP + HMR WS) only in dev mode
     expect(isAllowedRequestUrl('http://localhost:5173/', true)).toBe(true);
     expect(isAllowedRequestUrl('http://localhost:5173/assets/main.js', true)).toBe(true);
+    expect(isAllowedRequestUrl('ws://localhost:5173/', true)).toBe(true);
     expect(isAllowedRequestUrl('https://example.com/', true)).toBe(false);
     expect(isAllowedRequestUrl('http://127.0.0.1:5173/', true)).toBe(false);
-    expect(isAllowedRequestUrl('ws://localhost:5173/', true)).toBe(false);
   });
 });
 
@@ -214,7 +214,7 @@ describe('main/ipc handlers', () => {
       FIXTURE_DIR,
     );
     expect(added.providerId).toBe('codex');
-    expect(added.path).toBe(path.resolve(FIXTURE_DIR));
+    expect(added.path).toBe(fs.realpathSync(FIXTURE_DIR));
 
     const list = await invoke<Array<{ id: number }>>(IPC_CHANNELS.ROOTS_LIST);
     expect(list).toHaveLength(1);
@@ -383,8 +383,10 @@ describe('main/ipc handlers', () => {
       canceled: true,
     });
 
-    // Export JSON with 0o600
+    // Export JSON overwriting pre-existing 0o644 file tightens permissions to 0o600
     const jsonOut = path.join(tmpDir, 'out.json');
+    fs.writeFileSync(jsonOut, 'stale', { encoding: 'utf8', mode: 0o644 });
+    fs.chmodSync(jsonOut, 0o644);
     electronMocks.dialog.showSaveDialog.mockResolvedValueOnce({
       canceled: false,
       filePath: jsonOut,
@@ -398,6 +400,14 @@ describe('main/ipc handlers', () => {
     if (process.platform !== 'win32') {
       expect(fs.statSync(jsonOut).mode & 0o777).toBe(0o600);
     }
+
+    // Invalid export format / unknown CSV metric rejected
+    await expect(invoke(IPC_CHANNELS.EXPORT_SAVE, { format: 'xml' })).rejects.toThrow(
+      /Invalid export format/,
+    );
+    await expect(
+      invoke(IPC_CHANNELS.EXPORT_SAVE, { format: 'csv', metric: 'bogus_metric' }),
+    ).rejects.toThrow(/Unknown metric/);
 
     // Export CSV with 0o600
     const csvOut = path.join(tmpDir, 'out.csv');
