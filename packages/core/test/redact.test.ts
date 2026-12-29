@@ -23,6 +23,34 @@ describe('security/redact', () => {
       '.ssh/id_rsa',
       'id_ed25519',
       'home/.ssh/ID_ED25519',
+      'id_ecdsa',
+      'id_dsa',
+      'id_xmss',
+      'id_ecdsa_sk',
+      'id_ed25519_sk',
+      'cert.p12',
+      'cert.pfx',
+      'trust.jks',
+      'app.keystore',
+      'key.ppk',
+      'vault.kdbx',
+      'krb5.keytab',
+      '.npmrc',
+      '.netrc',
+      '.pypirc',
+      '.git-credentials',
+      '.pgpass',
+      '.htpasswd',
+      'credentials.yml',
+      'credentials.yaml',
+      'credentials.toml',
+      'secrets.json',
+      'secrets.yml',
+      'secrets.yaml',
+      'auth.toml',
+      'auth.yaml',
+      'auth.yml',
+      '.auth.json',
     ])('returns true for sensitive path %s', (relPath) => {
       expect(isSensitiveFilename(relPath)).toBe(true);
     });
@@ -185,6 +213,113 @@ describe('security/redact', () => {
       expect(res.redactedCount).toBe(0);
       expect(res.text).toHaveLength(512);
       expect(res.text).toBe(`${'x'.repeat(511)}…`);
+    });
+
+    it('redacts PEM/PGP blocks linearly without ReDoS on repeated BEGIN markers', () => {
+      const pgp = [
+        '-----BEGIN PGP PRIVATE KEY BLOCK-----',
+        'lQOYBF1234567890',
+        '-----END PGP PRIVATE KEY BLOCK-----',
+        'after',
+      ].join('\n');
+      const pgpRes = redactSecrets(pgp);
+      expect(pgpRes.text).toBe('[REDACTED:PEM_KEY]\nafter');
+      expect(pgpRes.redactedCount).toBe(1);
+
+      const pathological = '-----BEGIN PRIVATE KEY-----'.repeat(100_000);
+      const start = performance.now();
+      const res = redactSecrets(pathological);
+      const elapsedMs = performance.now() - start;
+      expect(res.text).toBe('[REDACTED:PEM_KEY]');
+      expect(res.redactedCount).toBe(1);
+      expect(elapsedMs).toBeLessThan(50);
+    });
+
+    it('redacts URL credentials, Basic/Digest/Token auth headers, and Cookie headers', () => {
+      const urlRes = redactSecrets('connect postgres://alice:s3cr3t%21@db.internal:5432/app');
+      expect(urlRes.text).toBe(
+        'connect postgres://alice:[REDACTED:URL_PASSWORD]@db.internal:5432/app',
+      );
+      expect(urlRes.redactedCount).toBe(1);
+
+      const basicRes = redactSecrets('Authorization: Basic dXNlcjpwYXNz');
+      expect(basicRes.text).toBe('Authorization: Basic [REDACTED:TOKEN]');
+      expect(basicRes.redactedCount).toBe(1);
+
+      const proxyRes = redactSecrets('Proxy-Authorization: Token abc123def456');
+      expect(proxyRes.text).toBe('Proxy-Authorization: Token [REDACTED:TOKEN]');
+      expect(proxyRes.redactedCount).toBe(1);
+
+      const digestRes = redactSecrets('Authorization: Digest username="Mufasa", response="6629fae"');
+      expect(digestRes.text).toBe('Authorization: Digest [REDACTED:TOKEN]');
+      expect(digestRes.redactedCount).toBe(1);
+
+      const cookieRes = redactSecrets('Cookie: session=abc123; csrf=xyz\nSet-Cookie: sid=999; HttpOnly');
+      expect(cookieRes.text).toBe('Cookie: [REDACTED:COOKIE]\nSet-Cookie: [REDACTED:COOKIE]');
+      expect(cookieRes.redactedCount).toBe(2);
+    });
+
+    it('does not corrupt normal English prose containing "bearer"', () => {
+      const prose = 'The bearer is a valid holder of the certificate.';
+      expect(redactSecrets(prose)).toEqual({ text: prose, redactedCount: 0 });
+    });
+
+    it('redacts Google, Stripe, Slack, GitLab, HuggingFace, npm, and SendGrid keys', () => {
+      const google = `AIza${'A'.repeat(35)}`;
+      const stripe = `sk_live_${'a1'.repeat(12)}`;
+      const slack = 'xoxb-1234567890-abcdef';
+      const gitlab = `glpat-${'b2'.repeat(10)}`;
+      const hf = `hf_${'c3'.repeat(12)}`;
+      const npm = `npm_${'d4'.repeat(12)}`;
+      const sendgrid = `SG.${'e'.repeat(16)}.${'f'.repeat(16)}`;
+      const input = [google, stripe, slack, gitlab, hf, npm, sendgrid].join(' ');
+      const res = redactSecrets(input, 1024);
+      expect(res.text).toBe(
+        '[REDACTED:GOOGLE_KEY] [REDACTED:STRIPE_KEY] [REDACTED:SLACK_TOKEN] [REDACTED:GITLAB_TOKEN] [REDACTED:HF_TOKEN] [REDACTED:NPM_TOKEN] [REDACTED:SENDGRID_KEY]',
+      );
+      expect(res.redactedCount).toBe(7);
+    });
+
+    it('redacts expanded secret keywords, query params, triple-escaped JSON, special chars, TOML, and YAML', () => {
+      const queryRes = redactSecrets(
+        'https://example.com/file?sig=abcdef12345&X-Amz-Signature=deadbeef&page=2',
+      );
+      expect(queryRes.text).toBe(
+        'https://example.com/file?sig=[REDACTED:SECRET]&X-Amz-Signature=[REDACTED:SECRET]&page=2',
+      );
+      expect(queryRes.redactedCount).toBe(2);
+
+      const tripleEscaped = '\\\\\\"api_key\\\\\\":\\\\\\"superSecretVal!@#$=+=\\\\\\"';
+      const tripleRes = redactSecrets(tripleEscaped, 1024);
+      expect(tripleRes.redactedCount).toBe(1);
+      expect(tripleRes.text).not.toContain('superSecretVal');
+
+      const specialUnquoted = 'api_key=abc123def456!@#$~:%==';
+      const specialRes = redactSecrets(specialUnquoted);
+      expect(specialRes.text).toBe('api_key=[REDACTED:SECRET]');
+      expect(specialRes.redactedCount).toBe(1);
+
+      const toml = 'api_key = """\nmultiline-toml-secret-value\n"""';
+      const tomlRes = redactSecrets(toml);
+      expect(tomlRes.text).toBe('api_key = """[REDACTED:SECRET]"""');
+      expect(tomlRes.redactedCount).toBe(1);
+
+      const yaml = 'password: |-\n  line1-secret-value\n  line2-secret-value\nother: ok';
+      const yamlRes = redactSecrets(yaml);
+      expect(yamlRes.text).toBe('password: |-\n  [REDACTED:SECRET]\nother: ok');
+      expect(yamlRes.redactedCount).toBe(1);
+
+      const nonSecretJson = '{"max_tokens": 128}';
+      expect(redactSecrets(nonSecretJson)).toEqual({ text: nonSecretJson, redactedCount: 0 });
+    });
+
+    it('does not split a UTF-16 surrogate pair when truncating', () => {
+      const emoji = '😀'; // 2 UTF-16 code units
+      const input = `ab${emoji}cd`; // length 6: a(0) b(1) hi(2) lo(3) c(4) d(5)
+      const res = redactSecrets(input, 4); // cut = 3 -> lastCode is hi(2) -> step back to 2
+      expect(res.text).toBe('ab…');
+      const lastBeforeEllipsis = res.text.charCodeAt(res.text.length - 2);
+      expect(lastBeforeEllipsis >= 0xd800 && lastBeforeEllipsis <= 0xdbff).toBe(false);
     });
 
     it('does not truncate when text equals maxExcerptLen', () => {

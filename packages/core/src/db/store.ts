@@ -1,7 +1,11 @@
 import Database from 'better-sqlite3';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { enforceSecureFilePermissions, ensureSecureDataDir } from '../platform/paths.js';
+import {
+  enforceSecureFilePermissions,
+  ensureSecureDataDir,
+  getDataDir,
+} from '../platform/paths.js';
 import type {
   ExtractedFileBundle,
   FileRecord,
@@ -13,6 +17,14 @@ import type {
 import { initSchema } from './schema.js';
 
 const DELETE_CHUNK_SIZE = 500;
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function normalizePrefix(prefix: string): string {
+  return prefix.replace(/\\/g, '/').replace(/\/+$/, '');
+}
 
 export interface FileFingerprint {
   id: number;
@@ -30,6 +42,7 @@ export interface FileFingerprint {
 export class IndexStore {
   private readonly db: Database.Database;
   private readonly dbPath: string;
+  private readonly readonly: boolean;
 
   private readonly stmtUpsertProvider: Database.Statement;
   private readonly stmtAddRoot: Database.Statement;
@@ -47,9 +60,11 @@ export class IndexStore {
   private readonly stmtClearArtifacts: Database.Statement;
   private readonly stmtClearUsage: Database.Statement;
   private readonly stmtClearSessions: Database.Statement;
-  private readonly stmtUpsertWorkspace: Database.Statement;
+  private readonly stmtInsertWorkspaceIgnore: Database.Statement;
+  private readonly stmtGetWorkspaceIdByProviderPath: Database.Statement;
   private readonly stmtUpsertSession: Database.Statement;
   private readonly stmtInsertEvent: Database.Statement;
+  private readonly stmtRelinkPromptHistory: Database.Statement;
   private readonly stmtInsertToolCall: Database.Statement;
   private readonly stmtInsertArtifact: Database.Statement;
   private readonly stmtInsertUsage: Database.Statement;
@@ -61,16 +76,44 @@ export class IndexStore {
   private readonly stmtGetLatestScanReports: Database.Statement;
   private readonly stmtGetSessionOwnerFileId: Database.Statement;
   private readonly stmtCancelRunningScanRuns: Database.Statement;
+  private readonly stmtDeleteFilesByPrefix: Database.Statement;
+  private stmtMarkSeenPath: Database.Statement | null = null;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readonly?: boolean }) {
     this.dbPath = dbPath;
-    if (dbPath !== ':memory:') {
-      ensureSecureDataDir(path.dirname(dbPath));
-    }
+    this.readonly = options?.readonly === true;
 
-    this.db = new Database(dbPath);
-    initSchema(this.db);
-    this.enforceDbPermissions();
+    if (this.readonly) {
+      this.db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      this.db.pragma('busy_timeout = 5000');
+    } else {
+      if (dbPath !== ':memory:') {
+        const dbDir = path.dirname(dbPath);
+        const isManagedDataDir = path.resolve(dbDir) === path.resolve(getDataDir());
+        ensureSecureDataDir(dbDir, { enforceExisting: isManagedDataDir });
+
+        if (process.platform !== 'win32') {
+          try {
+            const stat = fs.lstatSync(dbPath);
+            if (stat.isSymbolicLink()) {
+              throw new Error(`Refusing to open symlink database path: ${dbPath}`);
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw err;
+            }
+          }
+          const flags =
+            fs.constants.O_CREAT | fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0);
+          const fd = fs.openSync(dbPath, flags, 0o600);
+          fs.closeSync(fd);
+        }
+      }
+
+      this.db = new Database(dbPath);
+      initSchema(this.db);
+      this.enforceDbPermissions();
+    }
 
     this.stmtUpsertProvider = this.db.prepare(`
       INSERT INTO providers (id, name, folder_signature, adapter_version)
@@ -155,12 +198,12 @@ export class IndexStore {
     this.stmtClearUsage = this.db.prepare('DELETE FROM usage WHERE file_id = ?');
     this.stmtClearSessions = this.db.prepare('DELETE FROM sessions WHERE file_id = ?');
 
-    this.stmtUpsertWorkspace = this.db.prepare(`
-      INSERT INTO workspaces (id, path, provider_id)
+    this.stmtInsertWorkspaceIgnore = this.db.prepare(`
+      INSERT OR IGNORE INTO workspaces (id, path, provider_id)
       VALUES (@id, @path, @providerId)
-      ON CONFLICT(id) DO UPDATE SET
-        path = excluded.path,
-        provider_id = excluded.provider_id
+    `);
+    this.stmtGetWorkspaceIdByProviderPath = this.db.prepare(`
+      SELECT id FROM workspaces WHERE provider_id = ? AND path = ?
     `);
 
     this.stmtUpsertSession = this.db.prepare(`
@@ -194,8 +237,16 @@ export class IndexStore {
     `);
 
     this.stmtInsertEvent = this.db.prepare(`
-      INSERT INTO events (file_id, session_id, ordinal, timestamp, type, payload_excerpt)
-      VALUES (@fileId, @sessionId, @ordinal, @timestamp, @type, @payloadExcerpt)
+      INSERT INTO events (file_id, session_id, raw_session_id, ordinal, timestamp, type, payload_excerpt)
+      VALUES (@fileId, @sessionId, @rawSessionId, @ordinal, @timestamp, @type, @payloadExcerpt)
+    `);
+
+    this.stmtRelinkPromptHistory = this.db.prepare(`
+      UPDATE events
+      SET session_id = ?
+      WHERE type = 'prompt_history'
+        AND raw_session_id = ?
+        AND (session_id IS NULL OR session_id != ?)
     `);
 
     this.stmtInsertToolCall = this.db.prepare(`
@@ -282,18 +333,30 @@ export class IndexStore {
     );
     this.stmtCancelRunningScanRuns = this.db.prepare(`
       UPDATE scan_runs
-      SET status = 'cancelled', finished_at = ?
+      SET
+        status = 'cancelled',
+        finished_at = ?,
+        duration_ms = MAX(0, CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER))
       WHERE status = 'running'
+    `);
+    this.stmtDeleteFilesByPrefix = this.db.prepare(`
+      DELETE FROM files
+      WHERE root_id = ?
+        AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')
     `);
   }
 
   private enforceDbPermissions(): void {
-    if (this.dbPath === ':memory:') {
+    if (this.readonly || this.dbPath === ':memory:') {
       return;
     }
     for (const candidate of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
-      if (fs.existsSync(candidate)) {
+      try {
         enforceSecureFilePermissions(candidate);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
       }
     }
   }
@@ -361,13 +424,25 @@ export class IndexStore {
 
   appendFileExtractedChunk(fileId: number, chunk: ExtractedFileBundle): void {
     this.db.transaction(() => {
+      const workspaceIdRemap = new Map<string, string>();
       for (const ws of chunk.workspaces) {
-        this.stmtUpsertWorkspace.run(ws);
+        this.stmtInsertWorkspaceIgnore.run(ws);
+        const canonicalId = this.stmtGetWorkspaceIdByProviderPath
+          .pluck()
+          .get(ws.providerId, ws.path) as string | undefined;
+        if (canonicalId !== undefined && canonicalId !== ws.id) {
+          workspaceIdRemap.set(ws.id, canonicalId);
+        }
       }
 
       for (const session of chunk.sessions) {
+        const workspaceId =
+          session.workspaceId !== null
+            ? (workspaceIdRemap.get(session.workspaceId) ?? session.workspaceId)
+            : null;
         this.stmtUpsertSession.run({
           ...session,
+          workspaceId,
           fileId,
         });
       }
@@ -376,6 +451,7 @@ export class IndexStore {
         this.stmtInsertEvent.run({
           fileId,
           sessionId: event.sessionId,
+          rawSessionId: event.rawSessionId ?? event.sessionId ?? null,
           ordinal: event.ordinal,
           timestamp: event.timestamp,
           type: event.type,
@@ -437,6 +513,96 @@ export class IndexStore {
     })();
   }
 
+  relinkPromptHistoryForSession(sessionId: string): number {
+    const info = this.stmtRelinkPromptHistory.run(sessionId, sessionId, sessionId);
+    return info.changes;
+  }
+
+  deleteFilesByPrefix(rootId: number, relDirPrefix: string): number {
+    const normalized = normalizePrefix(relDirPrefix);
+    if (normalized.length === 0) {
+      return 0;
+    }
+
+    return this.db.transaction(() => {
+      const info = this.stmtDeleteFilesByPrefix.run(
+        rootId,
+        normalized,
+        `${escapeLike(normalized)}/%`,
+      );
+      if (info.changes > 0) {
+        this.stmtInvalidateSnapshots.run();
+      }
+      return info.changes;
+    })();
+  }
+
+  initSeenPathsTempTable(): void {
+    this.db.exec(
+      'CREATE TEMP TABLE IF NOT EXISTS scan_seen_paths (rel_path TEXT PRIMARY KEY); DELETE FROM scan_seen_paths;',
+    );
+    this.stmtMarkSeenPath = this.db.prepare(
+      'INSERT OR IGNORE INTO scan_seen_paths (rel_path) VALUES (?)',
+    );
+  }
+
+  markSeenPath(relPath: string): void {
+    if (this.stmtMarkSeenPath === null) {
+      this.initSeenPathsTempTable();
+    }
+    this.stmtMarkSeenPath!.run(relPath);
+  }
+
+  deleteUnseenFilesExcludingPrefixes(
+    rootId: number,
+    unreadablePrefixes: readonly string[],
+  ): number {
+    this.db.exec('CREATE TEMP TABLE IF NOT EXISTS scan_seen_paths (rel_path TEXT PRIMARY KEY);');
+
+    const normalizedPrefixes = unreadablePrefixes
+      .map(normalizePrefix)
+      .filter((p) => p.length > 0);
+
+    const exclusionClauses: string[] = [];
+    const exclusionParams: string[] = [];
+    for (const prefix of normalizedPrefixes) {
+      exclusionClauses.push("(f.rel_path != ? AND f.rel_path NOT LIKE ? ESCAPE '\\')");
+      exclusionParams.push(prefix, `${escapeLike(prefix)}/%`);
+    }
+
+    const whereExclusion =
+      exclusionClauses.length > 0 ? ` AND ${exclusionClauses.join(' AND ')}` : '';
+
+    const stmtSelectBatch = this.db.prepare(`
+      SELECT f.id
+      FROM files f
+      LEFT JOIN scan_seen_paths s ON s.rel_path = f.rel_path
+      WHERE f.root_id = ? AND s.rel_path IS NULL${whereExclusion}
+      LIMIT ?
+    `);
+
+    return this.db.transaction(() => {
+      let deleted = 0;
+      while (true) {
+        const ids = stmtSelectBatch
+          .pluck()
+          .all(rootId, ...exclusionParams, DELETE_CHUNK_SIZE) as number[];
+        if (ids.length === 0) {
+          break;
+        }
+        const placeholders = ids.map(() => '?').join(',');
+        const info = this.db
+          .prepare(`DELETE FROM files WHERE id IN (${placeholders})`)
+          .run(...ids);
+        deleted += info.changes;
+      }
+      if (deleted > 0) {
+        this.stmtInvalidateSnapshots.run();
+      }
+      return deleted;
+    })();
+  }
+
   deleteFilesByRelPaths(rootId: number, relPaths: string[]): number {
     if (relPaths.length === 0) {
       return 0;
@@ -473,14 +639,9 @@ export class IndexStore {
     metricId: string,
     filtersJson: string,
     valueJson: string,
+    computedAt = new Date().toISOString(),
   ): void {
-    this.stmtPutSnapshot.run(
-      cacheKey,
-      metricId,
-      filtersJson,
-      valueJson,
-      new Date().toISOString(),
-    );
+    this.stmtPutSnapshot.run(cacheKey, metricId, filtersJson, valueJson, computedAt);
   }
 
   startScanRun(rootId: number, providerId: string): number {
@@ -505,7 +666,8 @@ export class IndexStore {
   }
 
   getLatestScanReports(limit = 20): ScanReport[] {
-    return this.stmtGetLatestScanReports.all(limit) as ScanReport[];
+    const safeLimit = Number.isFinite(limit) ? Math.min(500, Math.max(1, Math.trunc(limit))) : 20;
+    return this.stmtGetLatestScanReports.all(safeLimit) as ScanReport[];
   }
 
   getSessionOwnerFileId(sessionId: string): number | null {
@@ -514,7 +676,8 @@ export class IndexStore {
   }
 
   cancelRunningScanRuns(): number {
-    const result = this.stmtCancelRunningScanRuns.run(new Date().toISOString());
+    const now = new Date().toISOString();
+    const result = this.stmtCancelRunningScanRuns.run(now, now);
     return result.changes;
   }
 
@@ -534,6 +697,7 @@ export class IndexStore {
       `);
     })();
     this.db.exec('VACUUM');
+    this.db.pragma('wal_checkpoint(TRUNCATE)');
     this.enforceDbPermissions();
   }
 

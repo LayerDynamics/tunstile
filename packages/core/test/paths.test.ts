@@ -30,13 +30,14 @@ describe('platform/paths', () => {
       expect(getDataDir(env, 'win32')).toBe('/custom/turnstile-data');
     });
 
-    it('ignores empty TURNSTILE_DATA_DIR and resolves per platform', () => {
+    it('ignores empty or whitespace-only TURNSTILE_DATA_DIR and resolves per platform', () => {
       const env = {
-        TURNSTILE_DATA_DIR: '',
+        TURNSTILE_DATA_DIR: '   \t  ',
         HOME: '/home/bob',
       };
       expect(getDataDir(env, 'darwin')).toBe('/home/bob/.turnstile');
       expect(getDataDir(env, 'linux')).toBe('/home/bob/.turnstile');
+      expect(getDataDir({ TURNSTILE_DATA_DIR: '  /custom/dir  ' }, 'linux')).toBe('/custom/dir');
     });
 
     it('resolves darwin using HOME/.turnstile', () => {
@@ -101,6 +102,49 @@ describe('platform/paths', () => {
       ensureSecureDataDir(targetDir);
       expect(fs.statSync(targetDir).mode & 0o777).toBe(0o700);
     });
+
+    it('preserves existing directory mode when enforceExisting is false', () => {
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), 'turnstile-paths-'));
+      tempDirs.push(base);
+
+      const existingDir = path.join(base, 'shared');
+      fs.mkdirSync(existingDir, { mode: 0o755 });
+      fs.chmodSync(existingDir, 0o755);
+
+      ensureSecureDataDir(existingDir, { enforceExisting: false });
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(existingDir).mode & 0o777).toBe(0o755);
+      }
+    });
+
+    it('throws when data directory path is a symlink and never chmods target', () => {
+      if (process.platform === 'win32') {
+        return;
+      }
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), 'turnstile-paths-'));
+      tempDirs.push(base);
+
+      const realDir = path.join(base, 'real');
+      fs.mkdirSync(realDir, { mode: 0o755 });
+      fs.chmodSync(realDir, 0o755);
+
+      const linkDir = path.join(base, 'link');
+      fs.symlinkSync(realDir, linkDir);
+
+      expect(() => ensureSecureDataDir(linkDir)).toThrow(/symlink/i);
+      expect(fs.statSync(realDir).mode & 0o777).toBe(0o755);
+    });
+
+    it('never chmods protected shared/system directories even with enforceExisting: true', () => {
+      if (process.platform === 'win32') {
+        return;
+      }
+      for (const dir of ['.', path.resolve('.'), os.tmpdir(), '/tmp', os.homedir(), '/']) {
+        const before = fs.statSync(dir).mode & 0o777;
+        ensureSecureDataDir(dir, { enforceExisting: true });
+        expect(fs.statSync(dir).mode & 0o777).toBe(before);
+      }
+    });
   });
 
   describe('enforceSecureFilePermissions', () => {
@@ -114,6 +158,24 @@ describe('platform/paths', () => {
 
       enforceSecureFilePermissions(filePath);
       expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
+    });
+
+    it('throws when file path is a symlink and never chmods target', () => {
+      if (process.platform === 'win32') {
+        return;
+      }
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), 'turnstile-paths-'));
+      tempDirs.push(base);
+
+      const targetFile = path.join(base, 'target.db');
+      fs.writeFileSync(targetFile, '', { mode: 0o644 });
+      fs.chmodSync(targetFile, 0o644);
+
+      const linkFile = path.join(base, 'link.db');
+      fs.symlinkSync(targetFile, linkFile);
+
+      expect(() => enforceSecureFilePermissions(linkFile)).toThrow(/symlink/i);
+      expect(fs.statSync(targetFile).mode & 0o777).toBe(0o644);
     });
   });
 });

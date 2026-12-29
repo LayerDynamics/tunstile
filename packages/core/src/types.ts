@@ -71,6 +71,7 @@ export interface EventRecord {
   id?: number;
   fileId: number;
   sessionId: string | null;
+  rawSessionId?: string | null;
   ordinal: number;
   timestamp: string;
   type: EventType;

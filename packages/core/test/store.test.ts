@@ -70,6 +70,7 @@ describe('db/IndexStore', () => {
     expect(indexes).toEqual([
       'idx_artifacts_session',
       'idx_events_file',
+      'idx_events_session_err',
       'idx_events_session_ord',
       'idx_files_category',
       'idx_files_root_status',
@@ -77,6 +78,7 @@ describe('db/IndexStore', () => {
       'idx_sessions_filter',
       'idx_tool_calls_name',
       'idx_tool_calls_session',
+      'idx_tool_calls_session_err',
       'idx_usage_session',
     ]);
 
@@ -597,6 +599,283 @@ describe('db/IndexStore', () => {
       'scan_runs',
     ]) {
       expect(db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get()).toBe(0);
+    }
+  });
+
+  it('preserves existing non-default 0o755 dir, opens readonly without mutating, and rejects schema_version mismatch', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turnstile-store-opts-'));
+    tempDirs.push(dir);
+    fs.chmodSync(dir, 0o755);
+
+    const dbPath = path.join(dir, 'turnstile.db');
+    const store = openStore(dbPath);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(dbPath).mode & 0o777).toBe(0o600);
+    }
+
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/ro-root', 'codex');
+    store.putSnapshot('k1', 'm1', '{}', '{"ok":true}', '2026-12-01T00:00:00.000Z');
+    const roStore = new IndexStore(dbPath, { readonly: true });
+    try {
+      expect(roStore.listRoots()).toHaveLength(1);
+      expect(roStore.listRoots()[0]?.id).toBe(root.id);
+      expect(roStore.getSnapshot('k1')).toBe('{"ok":true}');
+      expect(() => roStore.putSnapshot('k2', 'm1', '{}', '{}')).toThrow();
+    } finally {
+      roStore.close();
+    }
+
+    // Mutate schema_version and verify reopening throws a clear error
+    store.getRawDb().prepare("UPDATE schema_meta SET value = '99' WHERE key = 'schema_version'").run();
+    store.close();
+    expect(() => new IndexStore(dbPath)).toThrow(/Unsupported schema_version "99"/);
+  });
+
+  it('handles workspaces dual-UNIQUE conflict by remapping session.workspaceId to canonical id', () => {
+    const store = openStore();
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/ws-root', 'codex');
+    const fileId = store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'sessions/s1.jsonl',
+      absPath: '/tmp/ws-root/sessions/s1.jsonl',
+      category: 'sessions',
+      size: 100,
+      mtimeMs: 123.45,
+      hash: 'h1',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+
+    expect(store.getFileFingerprint(root.id, 'sessions/s1.jsonl')?.mtimeMs).toBeCloseTo(123.45);
+
+    store.appendFileExtractedChunk(fileId, {
+      workspaces: [{ id: 'ws-canonical', path: '/repo/same', providerId: 'codex' }],
+      sessions: [],
+      events: [],
+      toolCalls: [],
+      artifacts: [],
+      usage: [],
+    });
+
+    // Different id, same (provider_id, path)
+    store.appendFileExtractedChunk(fileId, {
+      workspaces: [{ id: 'ws-duplicate', path: '/repo/same', providerId: 'codex' }],
+      sessions: [
+        {
+          id: 'sess-remapped',
+          fileId,
+          rootId: root.id,
+          providerId: 'codex',
+          workspaceId: 'ws-duplicate',
+          startedAt: '2026-12-29T10:00:00.000Z',
+          endedAt: null,
+          durationMs: null,
+          outcome: 'unknown',
+          model: null,
+          cliVersion: null,
+          originator: null,
+        },
+      ],
+      events: [],
+      toolCalls: [],
+      artifacts: [],
+      usage: [],
+    });
+
+    const db = store.getRawDb();
+    expect(db.prepare('SELECT workspace_id FROM sessions WHERE id = ?').pluck().get('sess-remapped')).toBe(
+      'ws-canonical',
+    );
+  });
+
+  it('preserves events on session delete (SET NULL), relinks prompt_history, and supports prefix/unseen deletion', () => {
+    const store = openStore();
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/ph-root', 'codex');
+
+    const sessFileId = store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'sessions/s1.jsonl',
+      absPath: '/tmp/ph-root/sessions/s1.jsonl',
+      category: 'sessions',
+      size: 10,
+      mtimeMs: 1,
+      hash: 'h1',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+    const histFileId = store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'history.jsonl',
+      absPath: '/tmp/ph-root/history.jsonl',
+      category: 'logs',
+      size: 10,
+      mtimeMs: 1,
+      hash: 'h2',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+
+    store.appendFileExtractedChunk(histFileId, {
+      workspaces: [],
+      sessions: [],
+      events: [
+        {
+          fileId: histFileId,
+          sessionId: null,
+          rawSessionId: 'sess-ph',
+          ordinal: 0,
+          timestamp: '2026-12-29T09:59:00.000Z',
+          type: 'prompt_history',
+          payloadExcerpt: 'hello',
+        },
+      ],
+      toolCalls: [],
+      artifacts: [],
+      usage: [],
+    });
+
+    store.appendFileExtractedChunk(sessFileId, {
+      workspaces: [],
+      sessions: [
+        {
+          id: 'sess-ph',
+          fileId: sessFileId,
+          rootId: root.id,
+          providerId: 'codex',
+          workspaceId: null,
+          startedAt: '2026-12-29T10:00:00.000Z',
+          endedAt: null,
+          durationMs: null,
+          outcome: 'unknown',
+          model: null,
+          cliVersion: null,
+          originator: null,
+        },
+      ],
+      events: [],
+      toolCalls: [],
+      artifacts: [],
+      usage: [],
+    });
+
+    expect(store.relinkPromptHistoryForSession('sess-ph')).toBe(1);
+    const db = store.getRawDb();
+    expect(
+      db.prepare('SELECT session_id FROM events WHERE file_id = ?').pluck().get(histFileId),
+    ).toBe('sess-ph');
+
+    // Deleting session file sets session_id to NULL rather than deleting history event
+    store.clearFileExtractedData(sessFileId);
+    expect(
+      db.prepare('SELECT session_id FROM events WHERE file_id = ?').pluck().get(histFileId),
+    ).toBeNull();
+    expect(
+      db.prepare('SELECT raw_session_id FROM events WHERE file_id = ?').pluck().get(histFileId),
+    ).toBe('sess-ph');
+
+    // deleteFilesByPrefix escapes LIKE wildcards
+    store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'sub_dir/a.jsonl',
+      absPath: '/tmp/ph-root/sub_dir/a.jsonl',
+      category: 'other',
+      size: 1,
+      mtimeMs: 1,
+      hash: 'h3',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+    store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'subXdir/b.jsonl',
+      absPath: '/tmp/ph-root/subXdir/b.jsonl',
+      category: 'other',
+      size: 1,
+      mtimeMs: 1,
+      hash: 'h4',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+    expect(store.deleteFilesByPrefix(root.id, 'sub_dir')).toBe(1);
+    expect(store.getFileFingerprint(root.id, 'subXdir/b.jsonl')).toBeDefined();
+
+    // Temp-table unseen pruning excludes unreadable prefixes
+    store.initSeenPathsTempTable();
+    store.markSeenPath('history.jsonl');
+    const pruned = store.deleteUnseenFilesExcludingPrefixes(root.id, ['subXdir']);
+    expect(pruned).toBe(1); // deletes sessions/s1.jsonl, keeps history.jsonl & subXdir/b.jsonl
+    expect(store.listFilePathsForRoot(root.id)).toEqual(['history.jsonl', 'subXdir/b.jsonl']);
+  });
+
+  it('computes durationMs when cancelling running scan runs and clamps report limit', () => {
+    const store = openStore();
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/cancel-root', 'codex');
+
+    const runId = store.startScanRun(root.id, 'codex');
+    const pastStart = new Date(Date.now() - 2500).toISOString();
+    store.getRawDb().prepare('UPDATE scan_runs SET started_at = ? WHERE id = ?').run(pastStart, runId);
+
+    expect(store.cancelRunningScanRuns()).toBe(1);
+    const reports = store.getLatestScanReports(9999);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.status).toBe('cancelled');
+    expect(reports[0]?.durationMs).toBeGreaterThanOrEqual(2000);
+    expect(store.getLatestScanReports(0)).toHaveLength(1);
+  });
+
+  it('purgeAll checkpoints and truncates WAL so sentinel secret does not remain in DB or WAL', () => {
+    const dbPath = makeTempDbPath();
+    const store = openStore(dbPath);
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/wal-root', 'codex');
+    const sentinel = 'TURNSTILE_WAL_SENTINEL_9f8e7d6c5b4a';
+    store.upsertFileMeta({
+      rootId: root.id,
+      relPath: 'secret.jsonl',
+      absPath: '/tmp/wal-root/secret.jsonl',
+      category: 'logs',
+      size: 10,
+      mtimeMs: 1,
+      hash: 'hs',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: sentinel,
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+
+    store.purgeAll();
+    const dbBytes = fs.readFileSync(dbPath);
+    expect(dbBytes.includes(Buffer.from(sentinel))).toBe(false);
+    if (fs.existsSync(`${dbPath}-wal`)) {
+      const walBytes = fs.readFileSync(`${dbPath}-wal`);
+      expect(walBytes.includes(Buffer.from(sentinel))).toBe(false);
     }
   });
 });
