@@ -18,7 +18,7 @@
 | 5 | M2 | Incremental `ScanOrchestrator` & `chokidar` `RootWatcher` | Done | `2c7606e`, `35b49d3` | 107/107 core pass (`scan-engine`: 14, `watcher`: 1), typecheck & build pass | Stub session EOF check, unreadable subdir guard, bounded warnings |
 | 6 | M2 | SQL `MetricsEngine` & JSON/CSV exporter | Done | `0ba58db` | 119/119 core pass (`metrics` + `exporter`: 12/12), typecheck & build pass | Real golden fixture assertions, fan-out-free CTE SQL |
 | 7 | M3 | `@turnstile/cli` package | Done | `3901dcc` | 10/10 CLI pass, 119/119 core pass, typecheck & build pass | All 7 commands + exit codes 0/1/2 verified |
-| 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Pending | — | — | — |
+| 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Done | `61492f7`, `f6ce786` | 14/14 desktop pass, typecheck & build clean; 119/119 core pass | Fixed purge race, worker error/exit UI, `until` date filter |
 | 9 | M4 | Fuzzing & NFR stress benchmarks (FR-23, OQ-7) | Pending | — | — | — |
 | 10 | M4 | macOS arm64 packaging, README & E2E smoke check | Pending | — | — | — |
 
