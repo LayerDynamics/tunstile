@@ -177,6 +177,20 @@ async function writeStressJsonlFile(filePath: string, targetBytes: number): Prom
     'utf8',
   );
 
+  const emptyTail = Buffer.from(
+    `${JSON.stringify({
+      type: 'response_item',
+      timestamp: new Date(startTs + 119_000).toISOString(),
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        content: '',
+      },
+    })}\n`,
+    'utf8',
+  );
+  const tailWrapperBytes = emptyTail.length;
+
   let written = 0;
   try {
     await writeBufferChunked(stream, header);
@@ -185,17 +199,21 @@ async function writeStressJsonlFile(filePath: string, targetBytes: number): Prom
     const bodyLimit = targetBytes - footer.length;
     while (written < bodyLimit) {
       const remaining = bodyLimit - written;
-      if (remaining >= batchBuf.length) {
+      if (remaining >= batchBuf.length && remaining - batchBuf.length >= tailWrapperBytes) {
+        await writeBufferChunked(stream, batchBuf);
+        written += batchBuf.length;
+      } else if (remaining >= batchBuf.length && remaining === batchBuf.length) {
         await writeBufferChunked(stream, batchBuf);
         written += batchBuf.length;
       } else {
+        const contentLen = Math.max(0, remaining - tailWrapperBytes);
         const line = JSON.stringify({
           type: 'response_item',
           timestamp: new Date(startTs + 119_000).toISOString(),
           payload: {
             type: 'message',
             role: 'assistant',
-            content: 'x'.repeat(Math.max(0, remaining - 140)),
+            content: 'x'.repeat(contentLen),
           },
         });
         const tail = Buffer.from(`${line}\n`, 'utf8');
@@ -483,15 +501,15 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
       const t0 = performance.now();
       const report = await ctx.orchestrator.scanRoot(codexDir);
       const durationMs = performance.now() - t0;
-      const throughputMBs = report.bytesScanned / MIB / (durationMs / 1000);
+      const throughputMiBs = report.bytesScanned / MIB / (durationMs / 1000);
 
       console.log(
-        `[bench:throughput] bytes=${report.bytesScanned} (${(report.bytesScanned / MIB).toFixed(2)} MiB) durationMs=${durationMs.toFixed(2)} throughputMBs=${throughputMBs.toFixed(2)} filesParsed=${report.filesParsed} filesFallback=${report.filesFallback} filesFailed=${report.filesFailed}`,
+        `[bench:throughput] bytes=${report.bytesScanned} (${(report.bytesScanned / MIB).toFixed(2)} MiB) durationMs=${durationMs.toFixed(2)} throughputMiBs=${throughputMiBs.toFixed(2)} MiB/s filesParsed=${report.filesParsed} filesFallback=${report.filesFallback} filesFailed=${report.filesFailed}`,
       );
 
       expect(report.status).toBe('completed');
       expect(report.bytesScanned).toBe(totalBytes);
-      expect(throughputMBs).toBeGreaterThanOrEqual(50);
+      expect(throughputMiBs).toBeGreaterThanOrEqual(50);
     } finally {
       store?.close();
       fs.rmSync(workDir, { recursive: true, force: true });
@@ -537,8 +555,11 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
         `[bench:rss] fileBytes=${fileBytes} (${(fileBytes / GIB).toFixed(2)} GiB) durationMs=${durationMs.toFixed(2)} peakRssMB=${peakRssMB.toFixed(2)} status=${report.status} filesParsed=${report.filesParsed} filesFailed=${report.filesFailed}`,
       );
 
+      expect(fileBytes).toBe(targetBytes);
       expect(report.status).toBe('completed');
       expect(report.filesSeen).toBe(1);
+      expect(report.filesParsed).toBe(1);
+      expect(report.filesFailed).toBe(0);
       expect(peakRssBytes).toBeLessThan(GIB);
     } finally {
       if (sampler) {
@@ -550,7 +571,15 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
   }, 300_000);
 
   it('incremental rescan: no-change rescan of BENCH_FILE_COUNT files finishes in < 2000 ms', async () => {
-    const fileCount = Number(process.env.BENCH_FILE_COUNT ?? '100000');
+    const rawCount = process.env.BENCH_FILE_COUNT;
+    let fileCount = 100_000;
+    if (rawCount !== undefined && rawCount.trim().length > 0) {
+      const parsed = Number(rawCount.trim());
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new Error(`Invalid BENCH_FILE_COUNT: "${rawCount}" (expected positive integer)`);
+      }
+      fileCount = parsed;
+    }
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turnstile-bench-rescan-'));
     const codexDir = path.join(workDir, '.codex');
     const dbPath = path.join(workDir, 'index.db');
@@ -568,6 +597,7 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
 
       expect(initialReport.status).toBe('completed');
       expect(initialReport.filesSeen).toBe(fileCount);
+      expect(initialReport.filesFailed).toBe(0);
 
       const rescanStart = performance.now();
       const rescanReport = await ctx.orchestrator.scanRoot(codexDir);
@@ -579,6 +609,7 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
 
       expect(rescanReport.status).toBe('completed');
       expect(rescanReport.filesSkipped).toBe(fileCount);
+      expect(rescanReport.filesFailed).toBe(0);
       expect(rescanMs).toBeLessThan(2000);
     } finally {
       store?.close();
@@ -628,6 +659,38 @@ describe('NFR stress benchmarks (§2.2, FR-23, OQ-7)', () => {
       for (const name of METRIC_NAMES) {
         expect(perMetricP95[name]!).toBeLessThan(300);
       }
+
+      const filteredDurations: number[] = [];
+      const filteredQuery = {
+        since: '2026-12-01',
+        until: '2026-12-20',
+        workspaceId: 'ws-0',
+      };
+      for (let i = 0; i < iterations; i += 1) {
+        const t0 = performance.now();
+        metrics.query('token_usage_and_cost', filteredQuery, { bypassCache: true });
+        filteredDurations.push(performance.now() - t0);
+      }
+      filteredDurations.sort((a, b) => a - b);
+      const filteredP95 = percentile(filteredDurations, 0.95);
+      console.log(
+        `[bench:metrics] filtered=token_usage_and_cost p50Ms=${percentile(filteredDurations, 0.5).toFixed(2)} p95Ms=${filteredP95.toFixed(2)}`,
+      );
+      expect(filteredP95).toBeLessThan(300);
+
+      const detailDurations: number[] = [];
+      for (let i = 0; i < iterations; i += 1) {
+        const t0 = performance.now();
+        const detail = metrics.getSessionDetail('bench-metrics-session-0000');
+        detailDurations.push(performance.now() - t0);
+        expect(detail).not.toBeNull();
+      }
+      detailDurations.sort((a, b) => a - b);
+      const detailP95 = percentile(detailDurations, 0.95);
+      console.log(
+        `[bench:metrics] getSessionDetail p50Ms=${percentile(detailDurations, 0.5).toFixed(2)} p95Ms=${detailP95.toFixed(2)}`,
+      );
+      expect(detailP95).toBeLessThan(300);
     } finally {
       store?.close();
       fs.rmSync(workDir, { recursive: true, force: true });

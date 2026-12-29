@@ -701,6 +701,10 @@ export class IndexStore {
     this.enforceDbPermissions();
   }
 
+  isReadonly(): boolean {
+    return this.readonly;
+  }
+
   getRawDb(): Database.Database {
     return this.db;
   }

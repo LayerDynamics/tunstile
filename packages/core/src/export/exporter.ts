@@ -1,5 +1,6 @@
 import {
   METRIC_NAMES,
+  normalizeFilters,
   type ActivityPerWorkspaceMetric,
   type AdapterCoverageMetric,
   type ArtifactsPerSessionMetric,
@@ -8,6 +9,7 @@ import {
   type MetricName,
   type MetricsEngine,
   type OutcomeRatesMetric,
+  type QueryOptions,
   type SessionDurationMetric,
   type SessionsPerDayMetric,
   type TokenUsageAndCostMetric,
@@ -17,12 +19,19 @@ import type { QueryFilters } from '../types.js';
 
 const EXPORT_SCHEMA_VERSION = '1';
 const CRLF = '\r\n';
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
 function escapeCsvField(value: unknown): string {
   if (value === null || value === undefined) {
     return '';
   }
-  const str = String(value);
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  let str = String(value);
+  if (typeof value === 'string' && FORMULA_PREFIX_RE.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -37,41 +46,34 @@ function formatCsv(headers: readonly string[], rows: ReadonlyArray<readonly unkn
   return `${lines.join(CRLF)}${CRLF}`;
 }
 
-function cleanFilters(filters?: QueryFilters): QueryFilters {
-  if (!filters) {
-    return {};
-  }
-  const cleaned: QueryFilters = {};
-  if (filters.providerId !== undefined) {
-    cleaned.providerId = filters.providerId;
-  }
-  if (filters.workspaceId !== undefined) {
-    cleaned.workspaceId = filters.workspaceId;
-  }
-  if (filters.rootId !== undefined) {
-    cleaned.rootId = filters.rootId;
-  }
-  if (filters.since !== undefined) {
-    cleaned.since = filters.since;
-  }
-  if (filters.until !== undefined) {
-    cleaned.until = filters.until;
-  }
-  return cleaned;
+export interface CsvExportOptions extends QueryOptions {
+  view?: 'byModel' | 'byDay';
 }
 
 /**
- * Exports all 10 catalog and evaluation metrics as a formatted JSON document.
+ * Exports all 10 catalog and evaluation metrics (or a single metric when specified)
+ * as a formatted JSON document with a trailing newline.
  */
-export function exportMetricsJson(engine: MetricsEngine, filters?: QueryFilters): string {
-  const normalizedFilters = cleanFilters(filters);
+export function exportMetricsJson(
+  engine: MetricsEngine,
+  filters?: QueryFilters,
+  metric?: MetricName,
+  options?: QueryOptions,
+): string {
+  const normalizedFilters = normalizeFilters(filters);
   const metrics: Record<string, unknown> = {};
 
-  for (const metricName of METRIC_NAMES) {
-    metrics[metricName] = engine.query(metricName, normalizedFilters).value;
-  }
+  engine.withReadSnapshot(() => {
+    if (metric !== undefined) {
+      metrics[metric] = engine.query(metric, normalizedFilters, options).value;
+    } else {
+      for (const metricName of METRIC_NAMES) {
+        metrics[metricName] = engine.query(metricName, normalizedFilters, options).value;
+      }
+    }
+  });
 
-  return JSON.stringify(
+  return `${JSON.stringify(
     {
       schemaVersion: EXPORT_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
@@ -80,7 +82,7 @@ export function exportMetricsJson(engine: MetricsEngine, filters?: QueryFilters)
     },
     null,
     2,
-  );
+  )}\n`;
 }
 
 /**
@@ -90,33 +92,41 @@ export function exportMetricsCsv(
   engine: MetricsEngine,
   metric: MetricName,
   filters?: QueryFilters,
+  options?: CsvExportOptions,
 ): string {
-  const normalizedFilters = cleanFilters(filters);
+  const normalizedFilters = normalizeFilters(filters);
 
   switch (metric) {
     case 'files_by_category': {
-      const value = engine.query<FilesByCategoryMetric>(metric, normalizedFilters).value;
+      const value = engine.query<FilesByCategoryMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         ['category', 'fileCount', 'totalBytes'],
         value.map((r) => [r.category, r.fileCount, r.totalBytes]),
       );
     }
     case 'sessions_per_day': {
-      const value = engine.query<SessionsPerDayMetric>(metric, normalizedFilters).value;
+      const value = engine.query<SessionsPerDayMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
-        ['day', 'sessionCount', 'completedCount', 'failedCount'],
-        value.map((r) => [r.day, r.sessionCount, r.completedCount, r.failedCount]),
+        ['day', 'sessionCount', 'completedCount', 'failedCount', 'abandonedCount', 'unknownCount'],
+        value.map((r) => [
+          r.day,
+          r.sessionCount,
+          r.completedCount,
+          r.failedCount,
+          r.abandonedCount,
+          r.unknownCount,
+        ]),
       );
     }
     case 'session_duration': {
-      const v = engine.query<SessionDurationMetric>(metric, normalizedFilters).value;
+      const v = engine.query<SessionDurationMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         ['count', 'avgMs', 'p50Ms', 'p95Ms', 'minMs', 'maxMs'],
         [[v.count, v.avgMs, v.p50Ms, v.p95Ms, v.minMs, v.maxMs]],
       );
     }
     case 'outcome_rates': {
-      const v = engine.query<OutcomeRatesMetric>(metric, normalizedFilters).value;
+      const v = engine.query<OutcomeRatesMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         [
           'total',
@@ -127,6 +137,7 @@ export function exportMetricsCsv(
           'completedPct',
           'failedPct',
           'abandonedPct',
+          'unknownPct',
         ],
         [
           [
@@ -138,12 +149,13 @@ export function exportMetricsCsv(
             v.completedPct,
             v.failedPct,
             v.abandonedPct,
+            v.unknownPct,
           ],
         ],
       );
     }
     case 'tool_calls': {
-      const v = engine.query<ToolCallsMetric>(metric, normalizedFilters).value;
+      const v = engine.query<ToolCallsMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         [
           'toolName',
@@ -166,7 +178,7 @@ export function exportMetricsCsv(
       );
     }
     case 'error_and_retry_rates': {
-      const v = engine.query<ErrorAndRetryRatesMetric>(metric, normalizedFilters).value;
+      const v = engine.query<ErrorAndRetryRatesMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         [
           'totalSessions',
@@ -193,9 +205,23 @@ export function exportMetricsCsv(
       );
     }
     case 'token_usage_and_cost': {
-      const v = engine.query<TokenUsageAndCostMetric>(metric, normalizedFilters).value;
+      const v = engine.query<TokenUsageAndCostMetric>(metric, normalizedFilters, options).value;
+      if (options?.view === 'byDay') {
+        return formatCsv(
+          ['day', 'tokensIn', 'tokensOut', 'costUsd', 'unpricedUsageCount'],
+          v.byDay.map((r) => [r.day, r.tokensIn, r.tokensOut, r.costUsd, r.unpricedUsageCount]),
+        );
+      }
       return formatCsv(
-        ['model', 'tokensIn', 'tokensCachedIn', 'tokensOut', 'tokensReasoning', 'costUsd'],
+        [
+          'model',
+          'tokensIn',
+          'tokensCachedIn',
+          'tokensOut',
+          'tokensReasoning',
+          'costUsd',
+          'unpricedUsageCount',
+        ],
         v.byModel.map((r) => [
           r.model,
           r.tokensIn,
@@ -203,18 +229,19 @@ export function exportMetricsCsv(
           r.tokensOut,
           r.tokensReasoning,
           r.costUsd,
+          r.unpricedUsageCount,
         ]),
       );
     }
     case 'artifacts_per_session': {
-      const v = engine.query<ArtifactsPerSessionMetric>(metric, normalizedFilters).value;
+      const v = engine.query<ArtifactsPerSessionMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         ['totalArtifacts', 'linkedArtifacts', 'unlinkedArtifacts', 'avgPerSession'],
         [[v.totalArtifacts, v.linkedArtifacts, v.unlinkedArtifacts, v.avgPerSession]],
       );
     }
     case 'activity_per_workspace': {
-      const value = engine.query<ActivityPerWorkspaceMetric>(metric, normalizedFilters).value;
+      const value = engine.query<ActivityPerWorkspaceMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         [
           'workspaceId',
@@ -239,7 +266,7 @@ export function exportMetricsCsv(
       );
     }
     case 'adapter_coverage': {
-      const value = engine.query<AdapterCoverageMetric>(metric, normalizedFilters).value;
+      const value = engine.query<AdapterCoverageMetric>(metric, normalizedFilters, options).value;
       return formatCsv(
         [
           'providerId',

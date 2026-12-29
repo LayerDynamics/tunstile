@@ -218,4 +218,69 @@ describe('exporter', () => {
     const wsRows = parseRfc4180(wsCsv);
     expect(wsRows.some((r) => r[1] === crPath)).toBe(true);
   });
+
+  it('prevents CSV formula injection for strings while preserving genuine negative numbers', () => {
+    const db = store.getRawDb();
+    const rootId = store.listRoots()[0]!.id;
+    const fileId = store.upsertFileMeta({
+      rootId,
+      relPath: 'sessions/formula.jsonl',
+      absPath: path.join(tmpDir, 'formula.jsonl'),
+      category: 'sessions',
+      size: 10,
+      mtimeMs: Date.now(),
+      hash: 'formula1',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: new Date().toISOString(),
+    });
+    db.prepare(
+      `INSERT INTO sessions (id, file_id, root_id, provider_id, workspace_id, started_at, outcome)
+       VALUES ('sess-formula', ?, ?, 'codex', NULL, '2026-12-28T14:00:00.000Z', 'completed')`,
+    ).run(fileId, rootId);
+    db.prepare(
+      `INSERT INTO tool_calls (file_id, session_id, tool_name, started_at, ended_at, duration_ms, exit_status, is_error, is_retry)
+       VALUES (?, 'sess-formula', '=CMD()', '2026-12-28T14:00:00.000Z', '2026-12-28T14:00:01.000Z', -5, 0, 0, 0)`,
+    ).run(fileId);
+
+    const csv = exportMetricsCsv(engine, 'tool_calls');
+    const rows = parseRfc4180(csv);
+    const formulaRow = rows.find((r) => r[0] === "'=CMD()");
+    expect(formulaRow).toBeDefined();
+    expect(formulaRow?.[6]).toBe('-5');
+  });
+
+  it('supports unified single-metric JSON export with trailing newline and CSV token_usage_and_cost view projections', () => {
+    const singleJson = exportMetricsJson(engine, { providerId: 'codex' }, 'outcome_rates');
+    expect(singleJson.endsWith('\n')).toBe(true);
+    const parsed = JSON.parse(singleJson) as {
+      schemaVersion: string;
+      metrics: Record<string, unknown>;
+    };
+    expect(parsed.schemaVersion).toBe('1');
+    expect(Object.keys(parsed.metrics)).toEqual(['outcome_rates']);
+
+    const byModelCsv = exportMetricsCsv(engine, 'token_usage_and_cost');
+    expect(parseRfc4180(byModelCsv)[0]).toEqual([
+      'model',
+      'tokensIn',
+      'tokensCachedIn',
+      'tokensOut',
+      'tokensReasoning',
+      'costUsd',
+      'unpricedUsageCount',
+    ]);
+
+    const byDayCsv = exportMetricsCsv(engine, 'token_usage_and_cost', {}, { view: 'byDay' });
+    expect(parseRfc4180(byDayCsv)[0]).toEqual([
+      'day',
+      'tokensIn',
+      'tokensOut',
+      'costUsd',
+      'unpricedUsageCount',
+    ]);
+  });
 });

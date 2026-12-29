@@ -4,8 +4,8 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { METRIC_NAMES } from '@turnstile/core';
-import { runCli } from '../src/cli.js';
-import { formatBytes } from '../src/format.js';
+import { runCli, resolveDesktopLaunch } from '../src/cli.js';
+import { formatBytes, formatDiscovery, formatDurationMs, formatTable } from '../src/format.js';
 
 const mockHideDesktop = vi.hoisted(() => ({ value: false }));
 
@@ -436,8 +436,126 @@ describe('@turnstile/cli', () => {
     const lines = cap.stdout.trim().split('\n').filter((l) => l.length > 0);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     for (const line of lines) {
-      const parsed = JSON.parse(line) as { providerId?: string };
+      const parsed = JSON.parse(line) as { type?: string; providerId?: string };
+      expect(parsed.type).toBe('scan_report');
       expect(parsed.providerId).toBe('codex');
     }
+  });
+
+  it('operates read-only without creating DB for status, metrics, export, and purge when DB is absent', async () => {
+    const dataDir = process.env.TURNSTILE_DATA_DIR!;
+    const dbPath = path.join(dataDir, 'turnstile.db');
+
+    const capStatus = createCapturedIo();
+    expect(await runCli(['status', '--json'], capStatus.io)).toBe(0);
+    expect(fs.existsSync(dbPath)).toBe(false);
+    expect(fs.existsSync(dataDir)).toBe(false);
+
+    const capMetric = createCapturedIo();
+    expect(await runCli(['metrics', 'outcome_rates', '--json'], capMetric.io)).toBe(0);
+    expect(fs.existsSync(dbPath)).toBe(false);
+
+    const capExport = createCapturedIo();
+    expect(await runCli(['export', '--format', 'json'], capExport.io)).toBe(0);
+    expect(fs.existsSync(dbPath)).toBe(false);
+
+    const capPurgeRoot = createCapturedIo();
+    expect(await runCli(['purge', '--root', '1', '--yes'], capPurgeRoot.io)).toBe(1);
+    expect(fs.existsSync(dbPath)).toBe(false);
+
+    const capPurgeAll = createCapturedIo();
+    expect(await runCli(['purge', '--yes'], capPurgeAll.io)).toBe(0);
+    expect(capPurgeAll.stdout).toContain('No index database found');
+    expect(fs.existsSync(dbPath)).toBe(false);
+  });
+
+  it('rejects invalid dates, leading-zero root IDs, non-directory scans, and symlink/empty export --out', async () => {
+    for (const badDate of ['1', 'foo 2026', '2026-02-31', '2026-12-28T25:00:00Z']) {
+      const cap = createCapturedIo();
+      expect(await runCli(['metrics', 'outcome_rates', '--since', badDate], cap.io)).toBe(2);
+    }
+
+    const capLeadingZero = createCapturedIo();
+    expect(await runCli(['purge', '--root', '01', '--yes'], capLeadingZero.io)).toBe(2);
+
+    const singleFile = path.join(tempDir, 'plain.txt');
+    fs.writeFileSync(singleFile, 'hi', 'utf8');
+    const capFile = createCapturedIo();
+    expect(await runCli(['scan', singleFile], capFile.io)).toBe(1);
+
+    const capEmptyOut = createCapturedIo();
+    expect(await runCli(['export', '--format', 'json', '--out', '   '], capEmptyOut.io)).toBe(2);
+
+    const realTarget = path.join(tempDir, 'target.txt');
+    const symlinkPath = path.join(tempDir, 'link.json');
+    fs.writeFileSync(realTarget, 'do-not-overwrite', 'utf8');
+    fs.symlinkSync(realTarget, symlinkPath);
+    const capSymlink = createCapturedIo();
+    expect(await runCli(['export', '--format', 'json', '--out', symlinkPath], capSymlink.io)).toBe(1);
+    expect(fs.readFileSync(realTarget, 'utf8')).toBe('do-not-overwrite');
+
+    const capDir = createCapturedIo();
+    expect(await runCli(['export', '--format', 'json', '--out', tempDir], capDir.io)).toBe(1);
+  });
+
+  it('supports unified JSON single-metric export, CSV --view byDay, nested root dedup, and 0-root --discover --watch exit 1', async () => {
+    await runCli(['scan', FIXTURE_DIR], createCapturedIo().io);
+
+    const capJsonSingle = createCapturedIo();
+    expect(await runCli(['export', '--format', 'json', '--metric', 'outcome_rates'], capJsonSingle.io)).toBe(0);
+    const singleParsed = JSON.parse(capJsonSingle.stdout) as { metrics: Record<string, unknown> };
+    expect(Object.keys(singleParsed.metrics)).toEqual(['outcome_rates']);
+
+    const capByDay = createCapturedIo();
+    expect(
+      await runCli(
+        ['export', '--format', 'csv', '--metric', 'token_usage_and_cost', '--view', 'byDay'],
+        capByDay.io,
+      ),
+    ).toBe(0);
+    expect(capByDay.stdout).toContain('day,tokensIn,tokensOut,costUsd,unpricedUsageCount\r\n');
+
+    const capBadView = createCapturedIo();
+    expect(
+      await runCli(
+        ['export', '--format', 'csv', '--metric', 'token_usage_and_cost', '--view', 'invalid'],
+        capBadView.io,
+      ),
+    ).toBe(2);
+
+    const emptyParent = path.join(tempDir, 'empty-parent');
+    fs.mkdirSync(emptyParent, { recursive: true });
+    const capZeroWatch = createCapturedIo();
+    expect(await runCli(['scan', emptyParent, '--discover', '--watch', '--json'], capZeroWatch.io)).toBe(1);
+    expect(capZeroWatch.stdout).toBe('');
+    expect(capZeroWatch.stderr).toContain('No roots available to watch');
+
+    const nestedSub = path.join(FIXTURE_DIR, 'sessions');
+    const capNested = createCapturedIo();
+    expect(await runCli(['scan', FIXTURE_DIR, nestedSub, '--json'], capNested.io)).toBe(0);
+    expect(capNested.stderr).toContain('Skipping nested root');
+    expect(JSON.parse(capNested.stdout) as unknown[]).toHaveLength(1);
+  });
+
+  it('formats boundary values, sanitizes ANSI/controls, and resolves cross-platform desktop launch paths', () => {
+    expect(formatBytes(1023.6)).toBe('1.0 KB');
+    expect(formatDurationMs(999.6)).toBe('1.00s');
+    expect(formatDurationMs(59999.9)).toBe('1.0m');
+    expect(formatDurationMs(-5000)).toBe('-5.00s');
+
+    expect(formatTable([], [])).toBe('');
+    const sanitized = formatTable(['Name'], [['\x1B[31mred\x1B[0m\r\n\tcell']]);
+    expect(sanitized).not.toContain('\x1B');
+    expect(sanitized).not.toContain('\r');
+    expect(sanitized).not.toContain('\t');
+    expect(sanitized).toContain('red   cell');
+
+    const discEmptyAdded = formatDiscovery('/tmp', ['/tmp/.codex'], []);
+    expect(discEmptyAdded).toContain('0 newly registered');
+
+    const winTarget = resolveDesktopLaunch('win32', (p) => p.endsWith('Turnstile.exe'));
+    expect(winTarget?.command).toMatch(/Turnstile\.exe$/);
+    const linuxTarget = resolveDesktopLaunch('linux', (p) => p.endsWith('linux-unpacked/turnstile'));
+    expect(linuxTarget?.command).toMatch(/linux-unpacked\/turnstile$/);
   });
 });

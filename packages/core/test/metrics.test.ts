@@ -10,6 +10,9 @@ import {
   METRIC_NAMES,
   MetricsEngine,
   ScanOrchestrator,
+  canonicalJson,
+  normalizeFilterDate,
+  normalizeFilters,
   type ActivityPerWorkspaceMetric,
   type AdapterCoverage,
   type ArtifactsPerSessionMetric,
@@ -82,6 +85,8 @@ describe('MetricsEngine (golden fixture integration)', () => {
         sessionCount: 2,
         completedCount: 1,
         failedCount: 1,
+        abandonedCount: 0,
+        unknownCount: 0,
       },
     ]);
 
@@ -105,6 +110,7 @@ describe('MetricsEngine (golden fixture integration)', () => {
       completedPct: 50,
       failedPct: 50,
       abandonedPct: 0,
+      unknownPct: 0,
     });
 
     const toolCalls = engine.query<ToolCallsMetric>('tool_calls');
@@ -209,6 +215,7 @@ describe('MetricsEngine (golden fixture integration)', () => {
       completedPct: 100,
       failedPct: 0,
       abandonedPct: 0,
+      unknownPct: 0,
     });
 
     const toolCalls = engine.query<ToolCallsMetric>('tool_calls', {
@@ -252,6 +259,7 @@ describe('MetricsEngine (golden fixture integration)', () => {
       completedPct: 0,
       failedPct: 0,
       abandonedPct: 0,
+      unknownPct: 0,
     });
   });
 
@@ -494,6 +502,199 @@ describe('MetricsEngine (golden fixture integration)', () => {
       expect(emptyEngine.listWorkspaces()).toEqual([]);
     } finally {
       emptyStore.close();
+    }
+  });
+
+  it('strictly validates ISO-8601 filter dates and normalizes QueryFilters', () => {
+    expect(normalizeFilterDate('2026-12-28', 'since')).toBe('2026-12-28T00:00:00.000Z');
+    expect(normalizeFilterDate('2026-12-28', 'until')).toBe('2026-12-28T23:59:59.999Z');
+    expect(normalizeFilterDate('2026-12-28T10:30:00+02:00', 'since')).toBe(
+      '2026-12-28T08:30:00.000Z',
+    );
+    expect(normalizeFilterDate('2026-12-28T10:30:00.123456Z', 'until')).toBe(
+      '2026-12-28T10:30:00.123Z',
+    );
+
+    for (const bad of ['1', 'foo 2026', '2026-02-31', '2026-12-28T25:00:00Z', '2026-12-28T10:00:00+25:00']) {
+      expect(() => normalizeFilterDate(bad, 'since')).toThrow(/Invalid since ISO-8601/);
+      expect(() => normalizeFilterDate(bad, 'until')).toThrow(/Invalid until ISO-8601/);
+    }
+
+    expect(
+      normalizeFilters({
+        providerId: '  codex  ',
+        workspaceId: '   ',
+        rootId: 1,
+        since: '2026-12-28',
+        until: '2026-12-29',
+      }),
+    ).toEqual({
+      providerId: 'codex',
+      rootId: 1,
+      since: '2026-12-28T00:00:00.000Z',
+      until: '2026-12-29T23:59:59.999Z',
+    });
+
+    expect(() => normalizeFilters({ rootId: 0 })).toThrow(/Invalid rootId/);
+    expect(() => normalizeFilters({ rootId: -1 })).toThrow(/Invalid rootId/);
+    expect(() => normalizeFilters({ rootId: 1.5 })).toThrow(/Invalid rootId/);
+    expect(() => normalizeFilters({ since: '2026-12-29', until: '2026-12-28' })).toThrow(/since/);
+  });
+
+  it('keeps cached computedAt exact, recovers from corrupt snapshots, and guards pagination/detail limits', () => {
+    const first = engine.query<OutcomeRatesMetric>('outcome_rates', { providerId: 'codex' });
+    const cached = engine.query<OutcomeRatesMetric>('outcome_rates', { providerId: 'codex' });
+    expect(cached.cached).toBe(true);
+    expect(cached.computedAt).toBe(first.computedAt);
+
+    // Corrupt snapshot JSON should fall through to recompute cleanly
+    const db = store.getRawDb();
+    db.prepare('UPDATE metric_snapshots SET value_json = ?').run('{not-valid-json');
+    const recovered = engine.query<OutcomeRatesMetric>('outcome_rates', { providerId: 'codex' });
+    expect(recovered.cached).toBe(false);
+    expect(recovered.value).toEqual(first.value);
+
+    // Oversized offset returns empty rows safely without SQLite overflow
+    const hugeOffset = engine.listSessions({ offset: Number.MAX_SAFE_INTEGER + 100 });
+    expect(hugeOffset.rows).toEqual([]);
+    expect(hugeOffset.total).toBe(2);
+
+    // getSessionDetail({ limit: 0 }) returns empty arrays with truncated = true
+    const zeroDetail = engine.getSessionDetail('sess1', { limit: 0 });
+    expect(zeroDetail).not.toBeNull();
+    expect(zeroDetail!.events).toEqual([]);
+    expect(zeroDetail!.toolCalls).toEqual([]);
+    expect(zeroDetail!.usage).toEqual([]);
+    expect(zeroDetail!.artifacts).toEqual([]);
+    expect(zeroDetail!.totals.truncated).toBe(true);
+
+    // listWorkspaces pagination & listParseFailures providerId filter
+    expect(engine.listWorkspaces('codex', { limit: 1, offset: 0 })).toHaveLength(1);
+    expect(engine.listWorkspaces('codex', { limit: 1, offset: 1 })).toHaveLength(1);
+    expect(engine.listWorkspaces('codex', { limit: 1, offset: 2 })).toHaveLength(0);
+
+    store.upsertFileMeta({
+      rootId,
+      relPath: 'broken-provider.jsonl',
+      absPath: path.join(CODEX_FIXTURE_DIR, 'broken-provider.jsonl'),
+      category: 'sessions',
+      size: 10,
+      mtimeMs: Date.now(),
+      hash: 'bad1',
+      parseStatus: 'failed',
+      parseError: 'boom',
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: new Date().toISOString(),
+    });
+    expect(engine.listParseFailures({ providerId: 'codex' }).total).toBe(1);
+    expect(engine.listParseFailures({ providerId: 'other' }).total).toBe(0);
+
+    // Summary QueryOptions bypassCache
+    const overview = engine.getOverviewSummary({}, { bypassCache: true });
+    expect(overview.totalSessions).toBe(2);
+    const evaluation = engine.getEvaluationSummary({}, { bypassCache: true });
+    expect(evaluation.outcomeRates.total).toBe(2);
+    expect(canonicalJson({ b: 1, a: 2 })).toBe('{"a":2,"b":1}');
+  });
+
+  it('enforces exact integer remediation threshold, excludes skipped files, and aligns token/artifact date scoping', () => {
+    const memStore = new IndexStore(':memory:');
+    try {
+      const memEngine = new MetricsEngine(memStore);
+      memStore.upsertProvider({
+        id: 'p',
+        name: 'Provider',
+        folderSignature: '.p',
+        adapterVersion: '1.0.0',
+      });
+      const r = memStore.addRoot('/tmp/.p', 'p');
+      const db = memStore.getRawDb();
+
+      // 8995 parsed / 10000 total would round to 90.0% — must still need remediation!
+      // Test with smaller exact ratio: 1799 / 2000 = 89.95% -> roundPct = 90, exact integer check = true
+      const insertFile = db.prepare(
+        `INSERT INTO files (root_id, rel_path, abs_path, category, size, mtime_ms, hash, parse_status, parse_error, adapter_id, adapter_version, excerpt, updated_at)
+         VALUES (?, ?, ?, 'sessions', 10, ?, 'h', ?, NULL, 'p', '1.0.0', NULL, ?)`,
+      );
+      const dec10 = Date.parse('2026-12-10T12:00:00.000Z');
+      const dec20 = Date.parse('2026-12-20T12:00:00.000Z');
+
+      db.transaction(() => {
+        for (let i = 0; i < 1799; i += 1) {
+          insertFile.run(r.id, `p-${i}.jsonl`, `/tmp/.p/p-${i}.jsonl`, dec10, 'parsed', '2026-12-10T12:00:00.000Z');
+        }
+        for (let i = 0; i < 201; i += 1) {
+          insertFile.run(r.id, `f-${i}.jsonl`, `/tmp/.p/f-${i}.jsonl`, dec10, 'fallback', '2026-12-10T12:00:00.000Z');
+        }
+        // Skipped file must be excluded from denominator
+        insertFile.run(r.id, 's-0.jsonl', '/tmp/.p/s-0.jsonl', dec10, 'skipped', '2026-12-10T12:00:00.000Z');
+      })();
+
+      const cov = memEngine.query<AdapterCoverage[]>('adapter_coverage').value[0]!;
+      expect(cov.totalFiles).toBe(2000);
+      expect(cov.parsedFiles).toBe(1799);
+      expect(cov.coveragePct).toBe(90);
+      expect(cov.needsRemediation).toBe(true);
+
+      // Token usage: session started Dec 10, usage timestamp Dec 20
+      const fRow = db.prepare("SELECT id FROM files WHERE rel_path = 'p-0.jsonl'").get() as { id: number };
+      const f2Row = db.prepare("SELECT id FROM files WHERE rel_path = 'p-1.jsonl'").get() as { id: number };
+      db.prepare(
+        `INSERT INTO sessions (id, file_id, root_id, provider_id, workspace_id, started_at, duration_ms, outcome)
+         VALUES ('s-neg', ?, ?, 'p', NULL, '2026-12-10T10:00:00.000Z', -500, 'completed')`,
+      ).run(fRow.id, r.id);
+      db.prepare(
+        `INSERT INTO usage (file_id, session_id, timestamp, model, tokens_in, tokens_cached_in, tokens_out, tokens_reasoning, cost_usd, cost_is_estimated)
+         VALUES (?, 's-neg', '2026-12-20T10:00:00.000Z', 'gpt-5', 500, 0, 100, 0, NULL, 1)`,
+      ).run(fRow.id);
+
+      // Unlinked artifact with file mtime on Dec 20
+      db.prepare('UPDATE files SET mtime_ms = ? WHERE id = ?').run(dec20, f2Row.id);
+      db.prepare(
+        `INSERT INTO artifacts (file_id, session_id, link_confidence, artifact_type, size)
+         VALUES (?, NULL, 'unlinked', 'patch', 100)`,
+      ).run(f2Row.id);
+
+      // Negative duration must be excluded
+      expect(memEngine.query<SessionDurationMetric>('session_duration').value.count).toBe(0);
+
+      // Token usage filtered to Dec 20 matches totals, byModel, AND byDay consistently
+      const u = memEngine.query<TokenUsageAndCostMetric>('token_usage_and_cost', {
+        since: '2026-12-19',
+        until: '2026-12-21',
+      }).value;
+      expect(u.totalIn).toBe(500);
+      expect(u.unpricedUsageCount).toBe(1);
+      expect(u.byModel[0]?.tokensIn).toBe(500);
+      expect(u.byModel[0]?.unpricedUsageCount).toBe(1);
+      expect(u.byDay[0]?.day).toBe('2026-12-20');
+      expect(u.byDay[0]?.tokensIn).toBe(500);
+      expect(u.byDay[0]?.unpricedUsageCount).toBe(1);
+
+      // Unlinked artifact inside Dec 19..21 is included via f.mtime_ms
+      const arts = memEngine.query<ArtifactsPerSessionMetric>('artifacts_per_session', {
+        since: '2026-12-19',
+        until: '2026-12-21',
+      }).value;
+      expect(arts.totalArtifacts).toBe(1);
+      expect(arts.unlinkedArtifacts).toBe(1);
+
+      // Chronological LAG ordering in error_and_retry_rates
+      db.prepare(
+        `INSERT INTO tool_calls (file_id, session_id, tool_name, started_at, ended_at, is_error, is_retry)
+         VALUES (?, 's-neg', 'bash', '2026-12-10T10:02:00.000Z', '2026-12-10T10:02:01.000Z', 0, 1)`,
+      ).run(fRow.id); // Inserted first (lower id), but happened AFTER error!
+      db.prepare(
+        `INSERT INTO tool_calls (file_id, session_id, tool_name, started_at, ended_at, is_error, is_retry)
+         VALUES (?, 's-neg', 'bash', '2026-12-10T10:01:00.000Z', '2026-12-10T10:01:01.000Z', 1, 0)`,
+      ).run(fRow.id); // Inserted second (higher id), but happened FIRST!
+
+      const errRetry = memEngine.query<ErrorAndRetryRatesMetric>('error_and_retry_rates').value;
+      expect(errRetry.retryAfterErrorRatePct).toBe(100);
+    } finally {
+      memStore.close();
     }
   });
 });

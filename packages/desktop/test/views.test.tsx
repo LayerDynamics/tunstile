@@ -31,14 +31,29 @@ const sampleOverview: OverviewSummary = {
     completedPct: 75,
     failedPct: 16.7,
     abandonedPct: 8.3,
+    unknownPct: 0,
   },
   filesByCategory: [
     { category: 'sessions', fileCount: 24, totalBytes: 240000 },
     { category: 'logs', fileCount: 10, totalBytes: 50000 },
   ],
   sessionsPerDay: [
-    { day: '2026-12-27', sessionCount: 10, completedCount: 8, failedCount: 2 },
-    { day: '2026-12-28', sessionCount: 14, completedCount: 10, failedCount: 2 },
+    {
+      day: '2026-12-27',
+      sessionCount: 10,
+      completedCount: 8,
+      failedCount: 2,
+      abandonedCount: 0,
+      unknownCount: 0,
+    },
+    {
+      day: '2026-12-28',
+      sessionCount: 14,
+      completedCount: 10,
+      failedCount: 2,
+      abandonedCount: 2,
+      unknownCount: 0,
+    },
   ],
   tokenUsageAndCost: {
     totalIn: 120000,
@@ -55,11 +70,24 @@ const sampleOverview: OverviewSummary = {
         tokensOut: 40000,
         tokensReasoning: 5000,
         costUsd: 3.45,
+        unpricedUsageCount: 0,
       },
     ],
     byDay: [
-      { day: '2026-12-27', tokensIn: 50000, tokensOut: 15000, costUsd: 1.45 },
-      { day: '2026-12-28', tokensIn: 70000, tokensOut: 25000, costUsd: 2.0 },
+      {
+        day: '2026-12-27',
+        tokensIn: 50000,
+        tokensOut: 15000,
+        costUsd: 1.45,
+        unpricedUsageCount: 0,
+      },
+      {
+        day: '2026-12-28',
+        tokensIn: 70000,
+        tokensOut: 25000,
+        costUsd: 2.0,
+        unpricedUsageCount: 0,
+      },
     ],
   },
   toolCallsSummary: {

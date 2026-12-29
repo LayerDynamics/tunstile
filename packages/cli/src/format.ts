@@ -24,6 +24,18 @@ export interface StatusViewData {
   recentScans: ScanReport[];
 }
 
+// Strips ANSI CSI/OSC/single-char escape sequences and unsafe control chars.
+const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+const WHITESPACE_CONTROL_RE = /[\r\n\t]/g;
+const OTHER_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g;
+
+function sanitizeTerminalCell(value: string): string {
+  return value
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(WHITESPACE_CONTROL_RE, ' ')
+    .replace(OTHER_CONTROL_RE, '');
+}
+
 /**
  * Formats a byte count into a compact human-readable string.
  */
@@ -31,13 +43,13 @@ export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes)) {
     return '0 B';
   }
-  if (bytes < 1024) {
+  if (Math.round(bytes) < 1024) {
     return `${Math.max(0, Math.round(bytes))} B`;
   }
   const units = ['KB', 'MB', 'GB', 'TB'];
   let value = bytes;
   let unitIdx = -1;
-  while (value >= 1024 && unitIdx < units.length - 1) {
+  while (Math.round(value) >= 1024 && unitIdx < units.length - 1) {
     value /= 1024;
     unitIdx += 1;
   }
@@ -52,25 +64,33 @@ export function formatDurationMs(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) {
     return '-';
   }
-  if (ms < 1000) {
-    return `${Math.round(ms)}ms`;
+  const sign = ms < 0 ? '-' : '';
+  const abs = Math.abs(ms);
+  if (Math.round(abs) < 1000) {
+    return `${sign}${Math.round(abs)}ms`;
   }
-  if (ms < 60_000) {
-    return `${(ms / 1000).toFixed(2)}s`;
+  if (Math.round(abs / 10) < 6000) {
+    return `${sign}${(abs / 1000).toFixed(2)}s`;
   }
-  return `${(ms / 60_000).toFixed(1)}m`;
+  return `${sign}${(abs / 60_000).toFixed(1)}m`;
 }
 
 /**
- * Formats tabular string data with aligned columns.
+ * Formats tabular string data with aligned columns and sanitized terminal cells.
  */
 export function formatTable(
   headers: readonly string[],
   rows: ReadonlyArray<ReadonlyArray<string>>,
 ): string {
-  const widths = headers.map((h, idx) => {
+  if (headers.length === 0 && rows.length === 0) {
+    return '';
+  }
+  const safeHeaders = headers.map((h) => sanitizeTerminalCell(h));
+  const safeRows = rows.map((row) => row.map((cell) => sanitizeTerminalCell(cell)));
+
+  const widths = safeHeaders.map((h, idx) => {
     let max = h.length;
-    for (const row of rows) {
+    for (const row of safeRows) {
       const cell = row[idx] ?? '';
       if (cell.length > max) {
         max = cell.length;
@@ -83,9 +103,9 @@ export function formatTable(
     cells.map((cell, idx) => cell.padEnd(widths[idx] ?? cell.length)).join('  ');
 
   const lines = [
-    padRow(headers),
+    padRow(safeHeaders),
     widths.map((w) => '-'.repeat(w)).join('  '),
-    ...rows.map((r) => padRow(r)),
+    ...safeRows.map((r) => padRow(r)),
   ];
   return lines.join('\n');
 }
@@ -135,6 +155,13 @@ export function formatDiscovery(
 ): string {
   if (roots.length === 0) {
     return `No agent roots discovered under ${parentDir}.`;
+  }
+  if (added !== undefined && added.length === 0) {
+    const lines = [`Discovered ${roots.length} root(s) under ${parentDir} (0 newly registered):`];
+    for (const rootPath of roots) {
+      lines.push(`  - ${rootPath}`);
+    }
+    return lines.join('\n');
   }
   const lines = [`Discovered ${roots.length} root(s) under ${parentDir}:`];
   if (added && added.length > 0) {
@@ -246,12 +273,14 @@ export function formatMetricResult(result: MetricResult<unknown>): string {
         return `${header}\n(no data)`;
       }
       return `${header}\n${formatTable(
-        ['Day', 'Sessions', 'Completed', 'Failed'],
+        ['Day', 'Sessions', 'Completed', 'Failed', 'Abandoned', 'Unknown'],
         rows.map((r) => [
           r.day,
           String(r.sessionCount),
           String(r.completedCount),
           String(r.failedCount),
+          String(r.abandonedCount),
+          String(r.unknownCount),
         ]),
       )}`;
     }
@@ -281,24 +310,25 @@ export function formatMetricResult(result: MetricResult<unknown>): string {
             `${v.completed} (${v.completedPct}%)`,
             `${v.failed} (${v.failedPct}%)`,
             `${v.abandoned} (${v.abandonedPct}%)`,
-            String(v.unknown),
+            `${v.unknown} (${v.unknownPct}%)`,
           ],
         ],
       )}`;
     }
     case 'tool_calls': {
       const v = result.value as ToolCallsMetric;
-      const summary = `Total: ${v.total}, Success: ${v.successCount} (${v.successRatePct}%), Errors: ${v.errorCount}`;
+      const summary = `Total: ${v.total}, Success: ${v.successCount} (${v.successRatePct}%), Errors: ${v.errorCount}, Incomplete: ${v.incompleteCount}`;
       if (v.byTool.length === 0) {
         return `${header}\n${summary}`;
       }
       return `${header}\n${summary}\n${formatTable(
-        ['Tool', 'Count', 'Success', 'Errors', 'Success %', 'Avg Duration'],
+        ['Tool', 'Count', 'Success', 'Errors', 'Incomplete', 'Success %', 'Avg Duration'],
         v.byTool.map((r) => [
           r.toolName,
           String(r.count),
           String(r.successCount),
           String(r.errorCount),
+          String(r.incompleteCount),
           `${r.successRatePct}%`,
           formatDurationMs(r.avgDurationMs),
         ]),
@@ -333,19 +363,41 @@ export function formatMetricResult(result: MetricResult<unknown>): string {
     }
     case 'token_usage_and_cost': {
       const v = result.value as TokenUsageAndCostMetric;
-      const summary = `Tokens In: ${v.totalIn} (cached ${v.totalCachedIn}), Out: ${v.totalOut}, Reasoning: ${v.totalReasoning}, Est. Cost: $${v.totalCostUsd.toFixed(4)}`;
-      if (v.byModel.length === 0) {
-        return `${header}\n${summary}`;
+      const summary = `Tokens In: ${v.totalIn} (cached ${v.totalCachedIn}), Out: ${v.totalOut}, Reasoning: ${v.totalReasoning}, Est. Cost: $${v.totalCostUsd.toFixed(4)}, Unpriced: ${v.unpricedUsageCount}`;
+      const sections = [header, summary];
+      if (v.byModel.length > 0) {
+        sections.push(
+          formatTable(
+            ['Model', 'Tokens In', 'Cached In', 'Tokens Out', 'Reasoning', 'Cost USD', 'Unpriced'],
+            v.byModel.map((r) => [
+              r.model,
+              String(r.tokensIn),
+              String(r.tokensCachedIn),
+              String(r.tokensOut),
+              String(r.tokensReasoning),
+              `$${r.costUsd.toFixed(4)}`,
+              String(r.unpricedUsageCount),
+            ]),
+          ),
+        );
       }
-      return `${header}\n${summary}\n${formatTable(
-        ['Model', 'Tokens In', 'Tokens Out', 'Cost USD'],
-        v.byModel.map((r) => [
-          r.model,
-          String(r.tokensIn),
-          String(r.tokensOut),
-          `$${r.costUsd.toFixed(4)}`,
-        ]),
-      )}`;
+      if (v.byDay.length > 0) {
+        sections.push('');
+        sections.push('By Day:');
+        sections.push(
+          formatTable(
+            ['Day', 'Tokens In', 'Tokens Out', 'Cost USD', 'Unpriced'],
+            v.byDay.map((r) => [
+              r.day,
+              String(r.tokensIn),
+              String(r.tokensOut),
+              `$${r.costUsd.toFixed(4)}`,
+              String(r.unpricedUsageCount),
+            ]),
+          ),
+        );
+      }
+      return sections.join('\n');
     }
     case 'artifacts_per_session': {
       const v = result.value as ArtifactsPerSessionMetric;

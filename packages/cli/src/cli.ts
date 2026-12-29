@@ -1,19 +1,22 @@
 import { spawn } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import {
   createDefaultRegistry,
   discoverAgentRoots,
-  enforceSecureFilePermissions,
   exportMetricsCsv,
   exportMetricsJson,
   getDefaultDbPath,
   IndexStore,
   METRIC_NAMES,
   MetricsEngine,
+  normalizeFilterDate,
+  normalizeFilters,
   RootWatcher,
   ScanOrchestrator,
   type AdapterCoverageMetric,
@@ -55,6 +58,19 @@ interface FilterOptions {
   until?: string;
 }
 
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function readCliVersion(): string {
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(THIS_DIR, '../package.json'), 'utf8'),
+    ) as { version?: string };
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
 function toWriter(target: OutputWriter | undefined, fallback: NodeJS.WriteStream): (s: string) => void {
   if (!target) {
     return (chunk: string) => {
@@ -73,36 +89,26 @@ function isValidMetricName(name: string): name is MetricName {
   return (METRIC_NAMES as readonly string[]).includes(name);
 }
 
-function parseIsoFlag(label: string, value: string): string {
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) {
-    throw new CliError(`Invalid ${label} timestamp "${value}". Expected ISO-8601 date/time.`, 2);
-  }
-  return value;
-}
-
 function buildQueryFilters(opts: FilterOptions): QueryFilters {
-  const filters: QueryFilters = {};
+  const raw: QueryFilters = {};
   if (opts.provider !== undefined) {
-    filters.providerId = opts.provider;
+    raw.providerId = opts.provider;
   }
   if (opts.workspace !== undefined) {
-    filters.workspaceId = opts.workspace;
+    raw.workspaceId = opts.workspace;
   }
-  if (opts.since !== undefined) {
-    filters.since = parseIsoFlag('--since', opts.since);
+  try {
+    if (opts.since !== undefined) {
+      raw.since = normalizeFilterDate(opts.since, 'since');
+    }
+    if (opts.until !== undefined) {
+      raw.until = normalizeFilterDate(opts.until, 'until');
+    }
+    return normalizeFilters(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new CliError(message, 2);
   }
-  if (opts.until !== undefined) {
-    filters.until = parseIsoFlag('--until', opts.until);
-  }
-  if (
-    filters.since !== undefined &&
-    filters.until !== undefined &&
-    Date.parse(filters.since) > Date.parse(filters.until)
-  ) {
-    throw new CliError('--since must be earlier than or equal to --until.', 2);
-  }
-  return filters;
 }
 
 async function withStore<T>(
@@ -112,6 +118,26 @@ async function withStore<T>(
   const store = new IndexStore(dbPath);
   try {
     return await fn(store, dbPath);
+  } finally {
+    store.close();
+  }
+}
+
+async function withReadOnlyOrEmptyStore<T>(
+  fn: (store: IndexStore, dbPath: string, exists: boolean) => Promise<T> | T,
+): Promise<T> {
+  const dbPath = getDefaultDbPath();
+  if (!fs.existsSync(dbPath)) {
+    const emptyStore = new IndexStore(':memory:');
+    try {
+      return await fn(emptyStore, dbPath, false);
+    } finally {
+      emptyStore.close();
+    }
+  }
+  const store = new IndexStore(dbPath, { readonly: true });
+  try {
+    return await fn(store, dbPath, true);
   } finally {
     store.close();
   }
@@ -140,8 +166,93 @@ async function ensureExistingDirOrPath(targetPath: string, requireDirectory = fa
   return normalizeExistingPath(resolved);
 }
 
+function isNestedUnder(childPath: string, parentPath: string): boolean {
+  const normalizedParent = parentPath.endsWith(path.sep) ? parentPath : `${parentPath}${path.sep}`;
+  return childPath.startsWith(normalizedParent);
+}
+
+function deduplicateNestedRoots(roots: string[], writeErr: (s: string) => void): string[] {
+  const sorted = [...roots].sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const candidate of sorted) {
+    const covering = kept.find((parent) => candidate === parent || isNestedUnder(candidate, parent));
+    if (covering !== undefined) {
+      if (candidate !== covering) {
+        writeErr(`Skipping nested root ${candidate} (covered by ${covering}).\n`);
+      }
+      continue;
+    }
+    kept.push(candidate);
+  }
+  return kept;
+}
+
+function writeFileAtomicallyNoFollow(rawOutPath: string, content: string): string {
+  if (rawOutPath.trim().length === 0) {
+    throw new CliError('Invalid --out path: path must not be empty.', 2);
+  }
+  const outPath = path.resolve(rawOutPath);
+
+  try {
+    const stat = fs.lstatSync(outPath);
+    if (stat.isSymbolicLink()) {
+      throw new CliError(`Refusing to overwrite symlink export target: ${outPath}`, 1);
+    }
+    if (stat.isDirectory()) {
+      throw new CliError(`Export target path is a directory: ${outPath}`, 1);
+    }
+  } catch (err) {
+    if (err instanceof CliError) {
+      throw err;
+    }
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CliError(`Cannot access export target ${outPath}: ${msg}`, 1);
+    }
+  }
+
+  const parentDir = path.dirname(outPath);
+  if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+
+  const tmpName = `.turnstile-export-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmpPath = path.join(parentDir, tmpName);
+  const flags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, outPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error during cleanup
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore unlink error during cleanup
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CliError(`Failed to write export file ${outPath}: ${msg}`, 1);
+  }
+
+  return outPath;
+}
+
 function waitForWatcherShutdown(watcher: RootWatcher): Promise<void> {
-  return new Promise<void>((resolve) => {
+  return new Promise<void>((resolve, reject) => {
     let stopping = false;
     const handleSignal = (): void => {
       if (stopping) {
@@ -150,9 +261,7 @@ function waitForWatcherShutdown(watcher: RootWatcher): Promise<void> {
       stopping = true;
       process.off('SIGINT', handleSignal);
       process.off('SIGTERM', handleSignal);
-      void watcher.stop().finally(() => {
-        resolve();
-      });
+      void watcher.stop().then(() => resolve(), reject);
     };
 
     process.on('SIGINT', handleSignal);
@@ -160,26 +269,38 @@ function waitForWatcherShutdown(watcher: RootWatcher): Promise<void> {
   });
 }
 
-function resolveDesktopLaunch(): { command: string; args: string[] } | null {
-  const thisDir = path.dirname(fileURLToPath(import.meta.url));
-  const appCandidates = [
-    '/Applications/Turnstile.app/Contents/MacOS/Turnstile',
-    path.resolve(thisDir, '../../desktop/release/mac-arm64/Turnstile.app/Contents/MacOS/Turnstile'),
-    path.resolve(
-      thisDir,
-      '../../../packages/desktop/release/mac-arm64/Turnstile.app/Contents/MacOS/Turnstile',
-    ),
-  ];
+/**
+ * Resolves the platform-appropriate Turnstile desktop executable or Electron entrypoint.
+ */
+export function resolveDesktopLaunch(
+  platform: NodeJS.Platform = process.platform,
+  existsFn: (targetPath: string) => boolean = fs.existsSync,
+): { command: string; args: string[] } | null {
+  const appCandidates: string[] = [];
+
+  if (platform === 'darwin') {
+    appCandidates.push(
+      '/Applications/Turnstile.app/Contents/MacOS/Turnstile',
+      path.join(os.homedir(), 'Applications/Turnstile.app/Contents/MacOS/Turnstile'),
+      path.resolve(THIS_DIR, '../../desktop/release/mac-arm64/Turnstile.app/Contents/MacOS/Turnstile'),
+      path.resolve(THIS_DIR, '../../desktop/release/mac/Turnstile.app/Contents/MacOS/Turnstile'),
+      path.resolve(THIS_DIR, '../../desktop/release/mac-x64/Turnstile.app/Contents/MacOS/Turnstile'),
+    );
+  } else if (platform === 'win32') {
+    appCandidates.push(path.resolve(THIS_DIR, '../../desktop/release/win-unpacked/Turnstile.exe'));
+  } else {
+    appCandidates.push(path.resolve(THIS_DIR, '../../desktop/release/linux-unpacked/turnstile'));
+  }
 
   for (const candidate of appCandidates) {
-    if (fs.existsSync(candidate)) {
+    if (existsFn(candidate)) {
       return { command: candidate, args: [] };
     }
   }
 
   let desktopDir: string | null = null;
-  const localDesktopPkg = path.resolve(thisDir, '../../desktop/package.json');
-  if (fs.existsSync(localDesktopPkg)) {
+  const localDesktopPkg = path.resolve(THIS_DIR, '../../desktop/package.json');
+  if (existsFn(localDesktopPkg)) {
     desktopDir = path.dirname(localDesktopPkg);
   } else {
     try {
@@ -209,16 +330,17 @@ function resolveDesktopLaunch(): { command: string; args: string[] } | null {
     path.join(desktopDir, 'dist/main/index.js'),
     path.join(desktopDir, 'dist-electron/main/index.js'),
   ];
-  const mainEntry = mainCandidates.find((p) => fs.existsSync(p));
+  const mainEntry = mainCandidates.find((p) => existsFn(p));
   if (!mainEntry) {
     return null;
   }
 
+  const electronBinName = platform === 'win32' ? 'electron.cmd' : 'electron';
   const electronCandidates = [
-    path.join(desktopDir, 'node_modules/.bin/electron'),
-    path.resolve(desktopDir, '../../node_modules/.bin/electron'),
+    path.join(desktopDir, 'node_modules/.bin', electronBinName),
+    path.resolve(desktopDir, '../../node_modules/.bin', electronBinName),
   ];
-  const electronBin = electronCandidates.find((p) => fs.existsSync(p));
+  const electronBin = electronCandidates.find((p) => existsFn(p));
   if (!electronBin) {
     return null;
   }
@@ -235,10 +357,14 @@ async function launchUiDetached(stderr: (s: string) => void): Promise<number> {
     return 1;
   }
 
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+
   return new Promise<number>((resolve) => {
     const child = spawn(target.command, target.args, {
       detached: true,
       stdio: 'ignore',
+      env: childEnv,
     });
 
     child.once('spawn', () => {
@@ -254,7 +380,7 @@ async function launchUiDetached(stderr: (s: string) => void): Promise<number> {
 
 /**
  * Runs the Turnstile CLI with the given user arguments (excluding `node` and script path)
- * and optional stdout/stderr capture hooks, returning a POSIX exit code (`0`, `1`, or `2`).
+ * and optional stdout/stderr capture hooks, returning a POSIX exit code (`0`, `1`, `2`, `130`, or `143`).
  */
 export async function runCli(argv: string[], io?: CliIo): Promise<number> {
   const writeOut = toWriter(io?.stdout, process.stdout);
@@ -264,7 +390,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
   program
     .name('turnstile')
     .description('Local-first telemetry scanner, metrics engine, and analytics CLI for AI coding agents')
-    .version('0.1.0')
+    .version(readCliVersion())
     .exitOverride()
     .configureOutput({
       writeOut,
@@ -284,7 +410,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
         paths: string[],
         opts: { full?: boolean; watch?: boolean; discover?: boolean; json?: boolean },
       ) => {
-        const targetRoots: string[] = [];
+        const rawRoots: string[] = [];
         const seenRoots = new Set<string>();
 
         if (opts.discover) {
@@ -294,28 +420,30 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
             for (const root of discovered) {
               if (!seenRoots.has(root)) {
                 seenRoots.add(root);
-                targetRoots.push(root);
+                rawRoots.push(root);
               }
             }
           }
         } else {
           for (const rawPath of paths) {
-            const resolved = await ensureExistingDirOrPath(rawPath, false);
+            const resolved = await ensureExistingDirOrPath(rawPath, true);
             if (!seenRoots.has(resolved)) {
               seenRoots.add(resolved);
-              targetRoots.push(resolved);
+              rawRoots.push(resolved);
             }
           }
         }
 
+        const targetRoots = deduplicateNestedRoots(rawRoots, writeErr);
+
         if (targetRoots.length === 0) {
+          if (opts.watch) {
+            throw new CliError('No roots available to watch.', 1);
+          }
           if (opts.json) {
             writeOut('[]\n');
           } else {
             writeOut('No agent roots discovered.\n');
-          }
-          if (opts.watch) {
-            writeErr('No roots available to watch.\n');
           }
           return;
         }
@@ -325,18 +453,50 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           const reports: ScanReport[] = [];
           const scannedRootIds = new Set<number>();
 
-          for (const rootPath of targetRoots) {
-            const report = await orchestrator.scanRoot(rootPath, {
-              full: Boolean(opts.full),
-            });
-            reports.push(report);
-            scannedRootIds.add(report.rootId);
+          const controller = new AbortController();
+          let abortedSignal: NodeJS.Signals | null = null;
+          const onScanSignal = (sig: NodeJS.Signals): void => {
+            if (abortedSignal !== null) {
+              return;
+            }
+            abortedSignal = sig;
+            controller.abort();
+          };
+          const onSigInt = (): void => onScanSignal('SIGINT');
+          const onSigTerm = (): void => onScanSignal('SIGTERM');
+
+          process.on('SIGINT', onSigInt);
+          process.on('SIGTERM', onSigTerm);
+
+          try {
+            for (const rootPath of targetRoots) {
+              if (controller.signal.aborted) {
+                break;
+              }
+              const report = await orchestrator.scanRoot(rootPath, {
+                full: Boolean(opts.full),
+                signal: controller.signal,
+              });
+              reports.push(report);
+              scannedRootIds.add(report.rootId);
+              if (report.status === 'cancelled' || controller.signal.aborted) {
+                break;
+              }
+            }
+          } finally {
+            process.off('SIGINT', onSigInt);
+            process.off('SIGTERM', onSigTerm);
+          }
+
+          if (controller.signal.aborted || reports.some((r) => r.status === 'cancelled')) {
+            const exitCode = abortedSignal === 'SIGINT' ? 130 : abortedSignal === 'SIGTERM' ? 143 : 1;
+            throw new CliError('Scan cancelled.', exitCode);
           }
 
           if (opts.json) {
             if (opts.watch) {
               for (const report of reports) {
-                writeOut(`${JSON.stringify(report)}\n`);
+                writeOut(`${JSON.stringify({ type: 'scan_report', ...report })}\n`);
               }
             } else {
               writeOut(`${JSON.stringify(reports, null, 2)}\n`);
@@ -346,13 +506,11 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           }
 
           if (opts.watch) {
-            const watchedRoots = store
-              .listRoots()
-              .filter((r) => scannedRootIds.has(r.id));
+            const watchedRoots = store.listRoots().filter((r) => scannedRootIds.has(r.id));
             const watcher = new RootWatcher(store, orchestrator);
             watcher.start(watchedRoots, (ev) => {
               if (opts.json) {
-                writeOut(`${JSON.stringify(ev)}\n`);
+                writeOut(`${JSON.stringify({ type: 'watch_event', event: ev })}\n`);
               } else if (ev.type === 'error') {
                 writeErr(
                   `[watch error] root=${ev.rootId} ${ev.relPath}: ${ev.message ?? 'unknown error'}\n`,
@@ -411,7 +569,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
     .description('Show registered roots, adapter coverage, and recent scan runs')
     .option('--json', 'Output status summary as JSON')
     .action(async (opts: { json?: boolean }) => {
-      await withStore((store, dbPath) => {
+      await withReadOnlyOrEmptyStore((store, dbPath) => {
         const engine = new MetricsEngine(store);
         const roots = store.listRoots();
         const coverage = engine.query<AdapterCoverageMetric>('adapter_coverage').value;
@@ -454,7 +612,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
       }
       const filters = buildQueryFilters(opts);
 
-      await withStore((store) => {
+      await withReadOnlyOrEmptyStore((store) => {
         const engine = new MetricsEngine(store);
         const result = engine.query(name, filters);
         if (opts.json) {
@@ -470,6 +628,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
     .description('Export metrics in JSON or RFC-4180 CSV format')
     .option('--format <format>', 'Export format: json or csv')
     .option('--metric <name>', 'Metric name (required for csv)')
+    .option('--view <view>', 'CSV projection for token_usage_and_cost: byModel or byDay')
     .option('--out <file>', 'Write export output to a file path instead of stdout')
     .option('--provider <id>', 'Filter by provider ID')
     .option('--workspace <id>', 'Filter by workspace ID')
@@ -477,7 +636,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
     .option('--until <iso>', 'Filter sessions starting at or before ISO-8601 timestamp')
     .action(
       async (
-        opts: FilterOptions & { format?: string; metric?: string; out?: string },
+        opts: FilterOptions & { format?: string; metric?: string; view?: string; out?: string },
       ) => {
         if (!opts.format) {
           throw new CliError('Missing required --format <json|csv> option.', 2);
@@ -498,40 +657,39 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           metricName = opts.metric;
         }
 
+        let view: 'byModel' | 'byDay' | undefined;
+        if (opts.view !== undefined) {
+          if (opts.view !== 'byModel' && opts.view !== 'byDay') {
+            throw new CliError(
+              `Invalid --view "${opts.view}". Expected "byModel" or "byDay".`,
+              2,
+            );
+          }
+          view = opts.view;
+        }
+
         if (format === 'csv' && metricName === undefined) {
           throw new CliError('--metric <name> is required when --format csv is used.', 2);
         }
 
+        if (opts.out !== undefined && opts.out.trim().length === 0) {
+          throw new CliError('Invalid --out path: path must not be empty.', 2);
+        }
+
         const filters = buildQueryFilters(opts);
-        const content = await withStore((store) => {
+        const content = await withReadOnlyOrEmptyStore((store) => {
           const engine = new MetricsEngine(store);
           if (format === 'csv') {
             if (metricName === undefined) {
               throw new CliError('--metric <name> is required when --format csv is used.', 2);
             }
-            return exportMetricsCsv(engine, metricName, filters);
+            return exportMetricsCsv(engine, metricName, filters, view ? { view } : undefined);
           }
-          if (metricName !== undefined) {
-            return `${JSON.stringify(
-              {
-                schemaVersion: '1',
-                exportedAt: new Date().toISOString(),
-                filters,
-                metric: metricName,
-                value: engine.query(metricName, filters).value,
-              },
-              null,
-              2,
-            )}\n`;
-          }
-          return `${exportMetricsJson(engine, filters)}\n`;
+          return exportMetricsJson(engine, filters, metricName);
         });
 
         if (opts.out !== undefined) {
-          const outPath = path.resolve(opts.out);
-          fs.mkdirSync(path.dirname(outPath), { recursive: true });
-          fs.writeFileSync(outPath, content, { encoding: 'utf8', mode: 0o600 });
-          enforceSecureFilePermissions(outPath);
+          const outPath = writeFileAtomicallyNoFollow(opts.out, content);
           writeOut(`Exported ${format} to ${outPath}\n`);
         } else {
           writeOut(content);
@@ -554,7 +712,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
 
       let rootId: number | undefined;
       if (opts.root !== undefined) {
-        if (!/^\d+$/.test(opts.root)) {
+        if (!/^[1-9]\d*$/.test(opts.root)) {
           throw new CliError(`Invalid --root ID "${opts.root}". Expected a positive integer.`, 2);
         }
         rootId = Number.parseInt(opts.root, 10);
@@ -563,18 +721,27 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
         }
       }
 
-      await withStore((store, dbPath) => {
+      const dbPath = getDefaultDbPath();
+      if (!fs.existsSync(dbPath)) {
+        if (rootId !== undefined) {
+          throw new CliError(`Source root ID ${rootId} not found.`, 1);
+        }
+        writeOut(`No index database found at ${dbPath}\n`);
+        return;
+      }
+
+      await withStore((store, openDbPath) => {
         if (rootId !== undefined) {
           const existing = store.listRoots().find((r) => r.id === rootId);
           if (!existing) {
             throw new CliError(`Source root ID ${rootId} not found.`, 1);
           }
           store.removeRoot(rootId);
-          writeOut(`Removed root ${rootId} (${existing.path}) from ${dbPath}\n`);
+          writeOut(`Removed root ${rootId} (${existing.path}) from ${openDbPath}\n`);
           return;
         }
         store.purgeAll();
-        writeOut(`Purged all indexed telemetry from ${dbPath}\n`);
+        writeOut(`Purged all indexed telemetry from ${openDbPath}\n`);
       });
     });
 
