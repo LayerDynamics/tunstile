@@ -1,0 +1,19 @@
+appId: dev.turnstile.desktop
+productName: Turnstile
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+asarUnpack:
+  - '**/better-sqlite3/**'
+npmRebuild: true
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: dir
+      arch:
+        - arm64

@@ -1,0 +1,368 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  AdapterRegistry,
+  CodexAdapter,
+  discoverAgentRoots,
+  exportMetricsCsv,
+  exportMetricsJson,
+  getDefaultDbPath,
+  IndexStore,
+  METRIC_NAMES,
+  MetricsEngine,
+  type ListParseFailuresFilters,
+  type ListSessionsFilters,
+  type MetricName,
+  type QueryFilters,
+} from '@turnstile/core';
+import {
+  dialog,
+  ipcMain,
+  utilityProcess,
+  type BrowserWindow,
+  type UtilityProcess,
+} from 'electron';
+import {
+  IPC_CHANNELS,
+  type ExportSaveOptions,
+  type ExportSaveResult,
+  type ScanStartOptions,
+  type WorkerCommand,
+  type WorkerEvent,
+} from '../shared/ipc-types.js';
+
+export interface IpcController {
+  dispose(): void;
+}
+
+function isValidMetricName(name: string): name is MetricName {
+  return (METRIC_NAMES as readonly string[]).includes(name);
+}
+
+function sanitizeQueryFilters(input: unknown): QueryFilters {
+  if (typeof input !== 'object' || input === null) {
+    return {};
+  }
+  const raw = input as Record<string, unknown>;
+  const filters: QueryFilters = {};
+  if (typeof raw.providerId === 'string' && raw.providerId.trim().length > 0) {
+    filters.providerId = raw.providerId.trim();
+  }
+  if (typeof raw.workspaceId === 'string' && raw.workspaceId.trim().length > 0) {
+    filters.workspaceId = raw.workspaceId.trim();
+  }
+  if (typeof raw.rootId === 'number' && Number.isInteger(raw.rootId) && raw.rootId > 0) {
+    filters.rootId = raw.rootId;
+  }
+  if (typeof raw.since === 'string' && raw.since.trim().length > 0) {
+    filters.since = raw.since.trim();
+  }
+  if (typeof raw.until === 'string' && raw.until.trim().length > 0) {
+    filters.until = raw.until.trim();
+  }
+  return filters;
+}
+
+function sanitizeListSessionsFilters(input: unknown): ListSessionsFilters {
+  const base = sanitizeQueryFilters(input);
+  const filters: ListSessionsFilters = { ...base };
+  if (typeof input === 'object' && input !== null) {
+    const raw = input as Record<string, unknown>;
+    if (
+      raw.outcome === 'completed' ||
+      raw.outcome === 'failed' ||
+      raw.outcome === 'abandoned' ||
+      raw.outcome === 'unknown'
+    ) {
+      filters.outcome = raw.outcome;
+    }
+    if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
+      filters.limit = Math.min(Math.floor(raw.limit), 10000);
+    }
+    if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
+      filters.offset = Math.floor(raw.offset);
+    }
+  }
+  return filters;
+}
+
+function sanitizeListParseFailuresFilters(input: unknown): ListParseFailuresFilters {
+  const filters: ListParseFailuresFilters = {};
+  if (typeof input === 'object' && input !== null) {
+    const raw = input as Record<string, unknown>;
+    if (typeof raw.rootId === 'number' && Number.isInteger(raw.rootId) && raw.rootId > 0) {
+      filters.rootId = raw.rootId;
+    }
+    if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
+      filters.limit = Math.min(Math.floor(raw.limit), 10000);
+    }
+    if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
+      filters.offset = Math.floor(raw.offset);
+    }
+  }
+  return filters;
+}
+
+export function registerIpcHandlers(options: {
+  workerPath: string;
+  getMainWindow: () => BrowserWindow | null;
+}): IpcController {
+  const dbPath = getDefaultDbPath();
+  const store = new IndexStore(dbPath);
+  const registry = new AdapterRegistry();
+  registry.register(new CodexAdapter());
+  const engine = new MetricsEngine(store);
+
+  let worker: UtilityProcess | null = null;
+  let watchEnabled = false;
+
+  function broadcast(channel: string, payload: unknown): void {
+    const win = options.getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  }
+
+  function ensureWorker(): UtilityProcess {
+    if (worker) {
+      return worker;
+    }
+    const child = utilityProcess.fork(options.workerPath, [], {
+      serviceName: 'turnstile-scan-worker',
+    });
+
+    child.on('message', (raw: unknown) => {
+      const event = raw as WorkerEvent;
+      if (!event || typeof event !== 'object' || !('type' in event)) {
+        return;
+      }
+      switch (event.type) {
+        case 'scan_progress':
+          broadcast(IPC_CHANNELS.SCAN_PROGRESS, event.progress);
+          break;
+        case 'scan_complete':
+          broadcast(IPC_CHANNELS.SCAN_COMPLETE, event.reports);
+          break;
+        case 'watch_update':
+          broadcast(IPC_CHANNELS.WATCH_UPDATE, event.event);
+          break;
+        case 'error':
+          broadcast(IPC_CHANNELS.WATCH_UPDATE, {
+            type: 'error',
+            rootId: 0,
+            relPath: '',
+            message: event.message,
+          });
+          break;
+      }
+    });
+
+    child.on('exit', () => {
+      if (worker === child) {
+        worker = null;
+      }
+    });
+
+    worker = child;
+    return child;
+  }
+
+  function sendToWorker(cmd: WorkerCommand): void {
+    ensureWorker().postMessage(cmd);
+  }
+
+  const handle = <Args extends unknown[], Result>(
+    channel: string,
+    handler: (...args: Args) => Result | Promise<Result>,
+  ): void => {
+    ipcMain.handle(channel, async (_event, ...args) => handler(...(args as Args)));
+  };
+
+  handle(IPC_CHANNELS.ROOTS_LIST, () => store.listRoots());
+
+  handle(IPC_CHANNELS.ROOTS_ADD, async (rawPath: unknown) => {
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+      throw new Error('Root path must be a non-empty string.');
+    }
+    const resolved = path.resolve(rawPath.trim());
+    let stats: fs.Stats;
+    try {
+      stats = fs.statSync(resolved);
+    } catch {
+      throw new Error(`Directory not found: ${resolved}`);
+    }
+    if (!stats.isDirectory()) {
+      throw new Error(`Path is not a directory: ${resolved}`);
+    }
+    const adapter = await registry.detectProvider(resolved);
+    store.upsertProvider({
+      id: adapter.id,
+      name: adapter.name,
+      folderSignature: adapter.folderSignature,
+      adapterVersion: adapter.schemaVersion,
+    });
+    const record = store.addRoot(resolved, adapter.id);
+    if (watchEnabled) {
+      sendToWorker({ type: 'set_watch', enabled: true });
+    }
+    return record;
+  });
+
+  handle(IPC_CHANNELS.ROOTS_PICK_FOLDER, async () => {
+    const win = options.getMainWindow();
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: 'Select AI agent home folder',
+      properties: ['openDirectory'],
+    };
+    const result = win
+      ? await dialog.showOpenDialog(win, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0] ?? null;
+  });
+
+  handle(IPC_CHANNELS.ROOTS_DISCOVER, async (rawParentDir: unknown) => {
+    const parentDir =
+      typeof rawParentDir === 'string' && rawParentDir.trim().length > 0
+        ? path.resolve(rawParentDir.trim())
+        : os.homedir();
+    return discoverAgentRoots(parentDir, { maxDepth: 3 });
+  });
+
+  handle(IPC_CHANNELS.ROOTS_REMOVE, (rawRootId: unknown) => {
+    if (typeof rawRootId !== 'number' || !Number.isInteger(rawRootId) || rawRootId <= 0) {
+      throw new Error('Invalid rootId.');
+    }
+    store.removeRoot(rawRootId);
+    if (watchEnabled) {
+      sendToWorker({ type: 'set_watch', enabled: true });
+    }
+  });
+
+  handle(IPC_CHANNELS.ROOTS_PURGE_ALL, () => {
+    watchEnabled = false;
+    if (worker) {
+      worker.postMessage({ type: 'set_watch', enabled: false } satisfies WorkerCommand);
+      worker.postMessage({ type: 'cancel_scan' } satisfies WorkerCommand);
+    }
+    store.purgeAll();
+  });
+
+  handle(IPC_CHANNELS.SCAN_START, (rawOptions: unknown) => {
+    const opts = (rawOptions ?? {}) as ScanStartOptions;
+    if (typeof opts.rootId === 'number' && Number.isInteger(opts.rootId) && opts.rootId > 0) {
+      const root = store.listRoots().find((r) => r.id === opts.rootId);
+      if (!root) {
+        throw new Error(`Unknown rootId: ${opts.rootId}`);
+      }
+      const cmd: WorkerCommand = { type: 'scan_root', rootPath: root.path };
+      if (opts.full !== undefined) {
+        cmd.full = Boolean(opts.full);
+      }
+      sendToWorker(cmd);
+      return;
+    }
+    const cmd: WorkerCommand = { type: 'scan_all' };
+    if (opts.full !== undefined) {
+      cmd.full = Boolean(opts.full);
+    }
+    sendToWorker(cmd);
+  });
+
+  handle(IPC_CHANNELS.SCAN_CANCEL, () => {
+    if (worker) {
+      worker.postMessage({ type: 'cancel_scan' } satisfies WorkerCommand);
+    }
+  });
+
+  handle(IPC_CHANNELS.WATCH_SET, (rawEnabled: unknown) => {
+    watchEnabled = Boolean(rawEnabled);
+    sendToWorker({ type: 'set_watch', enabled: watchEnabled });
+    return watchEnabled;
+  });
+
+  handle(IPC_CHANNELS.METRICS_OVERVIEW, (rawFilters: unknown) =>
+    engine.getOverviewSummary(sanitizeQueryFilters(rawFilters)),
+  );
+
+  handle(IPC_CHANNELS.METRICS_EVALUATION, (rawFilters: unknown) =>
+    engine.getEvaluationSummary(sanitizeQueryFilters(rawFilters)),
+  );
+
+  handle(IPC_CHANNELS.METRICS_SESSIONS, (rawFilters: unknown) =>
+    engine.listSessions(sanitizeListSessionsFilters(rawFilters)),
+  );
+
+  handle(IPC_CHANNELS.METRICS_SESSION_DETAIL, (rawSessionId: unknown) => {
+    if (typeof rawSessionId !== 'string' || rawSessionId.trim().length === 0) {
+      return null;
+    }
+    return engine.getSessionDetail(rawSessionId.trim());
+  });
+
+  handle(IPC_CHANNELS.METRICS_PARSE_FAILURES, (rawFilters: unknown) =>
+    engine.listParseFailures(sanitizeListParseFailuresFilters(rawFilters)),
+  );
+
+  handle(IPC_CHANNELS.METRICS_WORKSPACES, (rawProviderId: unknown) => {
+    const providerId =
+      typeof rawProviderId === 'string' && rawProviderId.trim().length > 0
+        ? rawProviderId.trim()
+        : undefined;
+    return engine.listWorkspaces(providerId);
+  });
+
+  handle(IPC_CHANNELS.EXPORT_SAVE, async (rawOptions: unknown): Promise<ExportSaveResult> => {
+    const opts = (rawOptions ?? {}) as ExportSaveOptions;
+    const format = opts.format === 'csv' ? 'csv' : 'json';
+    const filters = sanitizeQueryFilters(opts.filters);
+    const metric: MetricName =
+      typeof opts.metric === 'string' && isValidMetricName(opts.metric)
+        ? opts.metric
+        : 'sessions_per_day';
+
+    const win = options.getMainWindow();
+    const defaultName =
+      format === 'csv' ? `turnstile-${metric}.csv` : 'turnstile-metrics.json';
+    const dialogOpts: Electron.SaveDialogOptions = {
+      title: 'Export Turnstile metrics',
+      defaultPath: defaultName,
+      filters:
+        format === 'csv'
+          ? [{ name: 'CSV files', extensions: ['csv'] }]
+          : [{ name: 'JSON files', extensions: ['json'] }],
+    };
+
+    const result = win
+      ? await dialog.showSaveDialog(win, dialogOpts)
+      : await dialog.showSaveDialog(dialogOpts);
+
+    if (result.canceled || !result.filePath) {
+      return { saved: false, canceled: true };
+    }
+
+    const content =
+      format === 'csv'
+        ? exportMetricsCsv(engine, metric, filters)
+        : exportMetricsJson(engine, filters);
+
+    fs.writeFileSync(result.filePath, content, { encoding: 'utf8', mode: 0o600 });
+    return { saved: true, path: result.filePath };
+  });
+
+  return {
+    dispose(): void {
+      if (worker) {
+        worker.kill();
+        worker = null;
+      }
+      for (const channel of Object.values(IPC_CHANNELS)) {
+        ipcMain.removeHandler(channel);
+      }
+      store.close();
+    },
+  };
+}
