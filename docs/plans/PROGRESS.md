@@ -20,7 +20,7 @@
 | 7 | M3 | `@turnstile/cli` package | Done | `3901dcc` | 10/10 CLI pass, 119/119 core pass, typecheck & build pass | All 7 commands + exit codes 0/1/2 verified |
 | 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Done | `61492f7`, `f6ce786` | 14/14 desktop pass, typecheck & build clean; 119/119 core pass | Fixed purge race, worker error/exit UI, `until` date filter |
 | 9 | M4 | Fuzzing & NFR stress benchmarks (FR-23, OQ-7) | Done | `206a4d6` | Fuzz 1/1 (200 files), Bench 4/4 pass | OQ-7 resolved: pure Node meets all targets |
-| 10 | M4 | macOS arm64 packaging, README & E2E smoke check | Pending | — | — | — |
+| 10 | M4 | macOS arm64 packaging, README & E2E smoke check | Done | `523fe3d` | `pnpm -r typecheck/test/build` pass (144/144), `Turnstile.app` verified, smoke check pass | `better-sqlite3@13.2.0` N-API works in both Electron 35.7.5 (ABI 133) & Node 26 (ABI 147) |
 
 ---
 
