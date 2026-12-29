@@ -106,6 +106,10 @@ Measured on Apple Silicon (Task 9):
 
 ## Documentation
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — package layout, streaming pipeline, security model, UI, and macOS packaging
+- [docs/DATA-MODEL.md](docs/DATA-MODEL.md) — SQLite schema (12 tables, 10 indexes), 10 catalog metrics, and Codex pricing table
+- [docs/ADAPTERS.md](docs/ADAPTERS.md) — `ProviderAdapter` contract, `GenericAdapter`, `CodexAdapter` routing/parsing, and extension guide
+- [docs/IPC-AND-CLI.md](docs/IPC-AND-CLI.md) — Electron IPC channels, `UtilityProcess` worker protocol, and full CLI reference
 - [docs/specs/SPEC-1-turnstile.md](docs/specs/SPEC-1-turnstile.md) — product specification and requirements
 - [docs/plans/PLAN-1-turnstile-v1.md](docs/plans/PLAN-1-turnstile-v1.md) — v1 implementation plan
 - [docs/plans/PROGRESS.md](docs/plans/PROGRESS.md) — task status, benchmark records, and decisions log

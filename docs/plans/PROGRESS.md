@@ -47,3 +47,4 @@
 | 2026-12-29 | Pin `better-sqlite3@^13.2.0` | `11.x` fails to compile on Node v26.13.1 V8 headers | Check Electron 35+ ABI in Task 8/10 |
 | 2026-12-29 | OQ-7 resolved: stay pure Node.js | Benchmarks pass all NFR targets (`81.44 MiB/s`, `1566.23 ms` 100k rescan, `302.42 MiB` RSS) | Revisit only if real workloads exceed targets |
 | 2026-12-29 | Final review fix wave (`0ed627f`) | Fixed 4 Must-Fix items + 8 deferred minors (bounded `getSessionDetail`, serialized worker scans, `ROOTS_REMOVE` race, truncated PEM redaction) | Verified by scoped re-review (12/12 addressed, 0 new breakage) |
+| 2026-12-29 | Complete test coverage & code-derived docs | Fixed Vitest `release/**` exclusion, added `main-security-ipc.test.ts` + `preload.test.ts` + 3 core test checks (`165/165` passing), wrote `docs/{ARCHITECTURE,DATA-MODEL,ADAPTERS,IPC-AND-CLI}.md` verified against source | `pnpm -r typecheck && pnpm -r test && pnpm -r build` exit `0` |
