@@ -62,6 +62,24 @@ describe('db/IndexStore', () => {
       'workspaces',
     ]);
 
+    const indexes = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name")
+      .pluck()
+      .all() as string[];
+
+    expect(indexes).toEqual([
+      'idx_artifacts_session',
+      'idx_events_file',
+      'idx_events_session_ord',
+      'idx_files_category',
+      'idx_files_root_status',
+      'idx_sessions_file',
+      'idx_sessions_filter',
+      'idx_tool_calls_name',
+      'idx_tool_calls_session',
+      'idx_usage_session',
+    ]);
+
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     expect(db.pragma('busy_timeout', { simple: true })).toBe(5000);

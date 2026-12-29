@@ -5,7 +5,7 @@ const isBench =
 export default {
   test: {
     exclude: isBench
-      ? ['**/node_modules/**', '**/dist/**']
-      : ['**/node_modules/**', '**/dist/**', '**/test/benchmark.test.ts'],
+      ? ['**/node_modules/**', '**/dist/**', '**/release/**']
+      : ['**/node_modules/**', '**/dist/**', '**/release/**', '**/test/benchmark.test.ts'],
   },
 };

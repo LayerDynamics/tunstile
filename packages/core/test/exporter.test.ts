@@ -183,4 +183,39 @@ describe('exporter', () => {
     const toolRows = parseRfc4180(toolCsv);
     expect(toolRows.some((r) => r[0] === trickyTool)).toBe(true);
   });
+
+  it('properly quotes standalone carriage returns (\\r) in RFC-4180 CSV', () => {
+    const crPath = '/repos/line1\rline2';
+    const db = store.getRawDb();
+    db.prepare('INSERT INTO workspaces (id, path, provider_id) VALUES (?, ?, ?)').run(
+      'ws-cr',
+      crPath,
+      'codex',
+    );
+    const rootId = store.listRoots()[0]!.id;
+    const fileId = store.upsertFileMeta({
+      rootId,
+      relPath: 'sessions/cr.jsonl',
+      absPath: path.join(tmpDir, 'cr.jsonl'),
+      category: 'sessions',
+      size: 10,
+      mtimeMs: Date.now(),
+      hash: 'def456',
+      parseStatus: 'parsed',
+      parseError: null,
+      adapterId: 'codex',
+      adapterVersion: '1.0.0',
+      excerpt: null,
+      updatedAt: new Date().toISOString(),
+    });
+    db.prepare(
+      `INSERT INTO sessions (id, file_id, root_id, provider_id, workspace_id, started_at, outcome)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('sess-cr', fileId, rootId, 'codex', 'ws-cr', '2026-12-28T13:00:00.000Z', 'completed');
+
+    const wsCsv = exportMetricsCsv(engine, 'activity_per_workspace');
+    expect(wsCsv).toContain(`"${crPath}"`);
+    const wsRows = parseRfc4180(wsCsv);
+    expect(wsRows.some((r) => r[1] === crPath)).toBe(true);
+  });
 });

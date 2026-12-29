@@ -296,7 +296,8 @@ describe('scanner/walker', () => {
       fs.mkdirSync(depth2, { recursive: true });
       fs.mkdirSync(depth3, { recursive: true });
       fs.mkdirSync(claudeDir, { recursive: true });
-      fs.symlinkSync(depth2, path.join(parent, 'alias-codex'), 'dir');
+      fs.mkdirSync(path.join(parent, 'alias'), { recursive: true });
+      fs.symlinkSync(depth2, path.join(parent, 'alias', '.codex'), 'dir');
 
       const shallow = await discoverAgentRoots(parent, { maxDepth: 2 });
       expect(shallow).toEqual([path.join(realParent, 'a', '.codex')]);
