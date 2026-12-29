@@ -1,0 +1,605 @@
+import type * as Database from 'better-sqlite3';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { AdapterRegistry } from '../adapters/registry.js';
+import type { AdapterFileInput, ProviderAdapter } from '../adapters/types.js';
+import type { IndexStore } from '../db/store.js';
+import type {
+  ExtractedFileBundle,
+  ParseStatus,
+  ScanProgress,
+  ScanReport,
+  SessionRecord,
+} from '../types.js';
+import { hashFileStream, walkRoot } from './walker.js';
+
+const PROGRESS_INTERVAL_MS = 100;
+
+export interface ScanRootOptions {
+  full?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: ScanProgress) => void;
+}
+
+export type SingleFileScanStatus = 'parsed' | 'fallback' | 'skipped' | 'failed';
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function toPosixRelPath(rootPath: string, absPath: string): string {
+  return path.relative(rootPath, absPath).split(path.sep).join('/');
+}
+
+/**
+ * Incremental, resumable scan orchestrator that walks registered roots read-only,
+ * skips unchanged files by `(size, mtimeMs)` and content SHA-256, isolates per-file
+ * errors, and commits extracted rows chunk-by-chunk into SQLite.
+ */
+export class ScanOrchestrator {
+  private readonly stmtHasSession: Database.Statement;
+
+  constructor(
+    private readonly store: IndexStore,
+    private readonly registry: AdapterRegistry,
+  ) {
+    this.stmtHasSession = this.store.getRawDb().prepare('SELECT 1 FROM sessions WHERE id = ?');
+  }
+
+  private sessionExists(sessionId: string): boolean {
+    return this.stmtHasSession.pluck().get(sessionId) !== undefined;
+  }
+
+  private prepareChunkForInsert(
+    chunk: ExtractedFileBundle,
+    meta: {
+      fileId: number;
+      rootId: number;
+      providerId: string;
+      mtimeMs: number;
+    },
+    deferIfMissingHistorySession: boolean,
+  ): ExtractedFileBundle | 'defer' {
+    const sessionsInChunk = new Set(chunk.sessions.map((s) => s.id));
+    const hasSession = (id: string): boolean => sessionsInChunk.has(id) || this.sessionExists(id);
+
+    const hasMissingHistorySession = chunk.events.some(
+      (ev) => ev.type === 'prompt_history' && ev.sessionId !== null && !hasSession(ev.sessionId),
+    );
+    const hasNonHistoryRecords =
+      chunk.sessions.length > 0 ||
+      chunk.toolCalls.length > 0 ||
+      chunk.usage.length > 0 ||
+      chunk.artifacts.length > 0 ||
+      chunk.events.some((ev) => ev.type !== 'prompt_history');
+
+    if (deferIfMissingHistorySession && hasMissingHistorySession && !hasNonHistoryRecords) {
+      return 'defer';
+    }
+
+    const fallbackTs = new Date(meta.mtimeMs).toISOString();
+    const earliestTsBySession = new Map<string, string>();
+    const noteTs = (sessionId: string, ts: string | null): void => {
+      if (!ts) {
+        return;
+      }
+      const existing = earliestTsBySession.get(sessionId);
+      if (!existing || Date.parse(ts) < Date.parse(existing)) {
+        earliestTsBySession.set(sessionId, ts);
+      }
+    };
+
+    const stubIds = new Set<string>();
+    const events = chunk.events.map((ev) => {
+      if (ev.sessionId === null || hasSession(ev.sessionId)) {
+        return ev;
+      }
+      if (ev.type === 'prompt_history') {
+        return { ...ev, sessionId: null };
+      }
+      stubIds.add(ev.sessionId);
+      noteTs(ev.sessionId, ev.timestamp);
+      return ev;
+    });
+
+    for (const tc of chunk.toolCalls) {
+      if (!hasSession(tc.sessionId)) {
+        stubIds.add(tc.sessionId);
+        noteTs(tc.sessionId, tc.startedAt ?? tc.endedAt);
+      }
+    }
+
+    for (const u of chunk.usage) {
+      if (!hasSession(u.sessionId)) {
+        stubIds.add(u.sessionId);
+        noteTs(u.sessionId, u.timestamp);
+      }
+    }
+
+    if (stubIds.size === 0 && !hasMissingHistorySession) {
+      return chunk;
+    }
+
+    const stubSessions: SessionRecord[] = Array.from(stubIds, (id) => ({
+      id,
+      fileId: meta.fileId,
+      rootId: meta.rootId,
+      providerId: meta.providerId,
+      workspaceId: null,
+      startedAt: earliestTsBySession.get(id) ?? fallbackTs,
+      endedAt: null,
+      durationMs: null,
+      outcome: 'unknown',
+      model: null,
+      cliVersion: null,
+      originator: null,
+    }));
+
+    return {
+      ...chunk,
+      sessions: stubSessions.length > 0 ? [...stubSessions, ...chunk.sessions] : chunk.sessions,
+      events,
+    };
+  }
+
+  private upsertFailedFile(
+    rootId: number,
+    provider: ProviderAdapter,
+    relPath: string,
+    absPath: string,
+    size: number,
+    mtimeMs: number,
+    hash: string,
+    errorMessage: string,
+  ): void {
+    this.store.upsertFileMeta({
+      rootId,
+      relPath,
+      absPath,
+      category: provider.classify(relPath),
+      size,
+      mtimeMs,
+      hash,
+      parseStatus: 'failed',
+      parseError: errorMessage,
+      adapterId: provider.id,
+      adapterVersion: provider.schemaVersion,
+      excerpt: null,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  private async parseAndPersistFile(
+    rootId: number,
+    provider: ProviderAdapter,
+    entry: { absPath: string; relPath: string; size: number; mtimeMs: number },
+    hash: string,
+    signal?: AbortSignal,
+    deferIfMissingHistorySession = false,
+  ): Promise<'parsed' | 'fallback' | 'failed' | 'deferred'> {
+    const matchedProvider = provider.canParse(entry.relPath);
+    const adapter = matchedProvider ? provider : this.registry.getFallback();
+    const targetStatus: ParseStatus =
+      matchedProvider && adapter.id === provider.id ? 'parsed' : 'fallback';
+
+    const fileMetaBase = {
+      rootId,
+      relPath: entry.relPath,
+      absPath: entry.absPath,
+      category: provider.classify(entry.relPath),
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+      hash,
+      adapterId: adapter.id,
+      adapterVersion: adapter.schemaVersion,
+    };
+
+    signal?.throwIfAborted();
+
+    const fileId = this.store.upsertFileMeta({
+      ...fileMetaBase,
+      parseStatus: targetStatus,
+      parseError: null,
+      excerpt: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    this.store.clearFileExtractedData(fileId);
+
+    const input: AdapterFileInput = {
+      fileId,
+      rootId,
+      providerId: provider.id,
+      absPath: entry.absPath,
+      relPath: entry.relPath,
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+    };
+
+    let fileExcerpt: string | null = null;
+
+    try {
+      for await (const chunk of adapter.parse(input)) {
+        signal?.throwIfAborted();
+        const prepared = this.prepareChunkForInsert(
+          chunk,
+          { fileId, rootId, providerId: provider.id, mtimeMs: entry.mtimeMs },
+          deferIfMissingHistorySession,
+        );
+        if (prepared === 'defer') {
+          this.store.clearFileExtractedData(fileId);
+          this.store.deleteFilesByRelPaths(rootId, [entry.relPath]);
+          return 'deferred';
+        }
+        if (prepared.fileExcerpt !== undefined) {
+          fileExcerpt = prepared.fileExcerpt;
+        }
+        this.store.appendFileExtractedChunk(fileId, prepared);
+      }
+      return targetStatus;
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        // Remove the interrupted file row so the next incremental scan parses it cleanly.
+        this.store.clearFileExtractedData(fileId);
+        this.store.deleteFilesByRelPaths(rootId, [entry.relPath]);
+        throw err;
+      }
+      this.store.clearFileExtractedData(fileId);
+      this.store.upsertFileMeta({
+        ...fileMetaBase,
+        parseStatus: 'failed',
+        parseError: formatError(err),
+        excerpt: fileExcerpt,
+        updatedAt: new Date().toISOString(),
+      });
+      return 'failed';
+    }
+  }
+
+  async scanRoot(rootPath: string, options?: ScanRootOptions): Promise<ScanReport> {
+    const resolvedRoot = path.resolve(rootPath);
+    const full = options?.full ?? false;
+    const signal = options?.signal;
+    const onProgress = options?.onProgress;
+
+    const provider = await this.registry.detectProvider(resolvedRoot);
+    this.store.upsertProvider({
+      id: provider.id,
+      name: provider.name,
+      folderSignature: provider.folderSignature,
+      adapterVersion: provider.schemaVersion,
+    });
+    const root = this.store.addRoot(resolvedRoot, provider.id);
+
+    const startedAtMs = Date.now();
+    const startedAt = new Date(startedAtMs).toISOString();
+    const runId = this.store.startScanRun(root.id, provider.id);
+
+    let filesSeen = 0;
+    let filesParsed = 0;
+    let filesFallback = 0;
+    let filesFailed = 0;
+    let filesSkipped = 0;
+    let filesDeleted = 0;
+    let bytesScanned = 0;
+    let rootUnreadable = false;
+    let lastProgressEmitMs = 0;
+
+    const seenRelPaths = new Set<string>();
+    const deferredFiles: Array<{
+      entry: { absPath: string; relPath: string; size: number; mtimeMs: number };
+      hash: string;
+    }> = [];
+
+    const emitProgress = (currentFile: string, force = false): void => {
+      if (!onProgress) {
+        return;
+      }
+      const now = Date.now();
+      if (!force && now - lastProgressEmitMs < PROGRESS_INTERVAL_MS) {
+        return;
+      }
+      lastProgressEmitMs = now;
+      onProgress({
+        rootId: root.id,
+        filesSeen,
+        filesParsed,
+        filesFallback,
+        filesSkipped,
+        filesFailed,
+        bytesScanned,
+        currentFile,
+      });
+    };
+
+    const buildReport = (
+      status: ScanReport['status'],
+      finishedAt: string | null,
+    ): ScanReport => ({
+      id: runId,
+      rootId: root.id,
+      providerId: provider.id,
+      status,
+      startedAt,
+      finishedAt,
+      durationMs: Date.now() - startedAtMs,
+      filesSeen,
+      filesParsed,
+      filesFallback,
+      filesFailed,
+      filesSkipped,
+      filesDeleted,
+      bytesScanned,
+    });
+
+    try {
+      const walkOptions = signal ? { signal } : undefined;
+      for await (const entry of walkRoot(resolvedRoot, walkOptions)) {
+        signal?.throwIfAborted();
+
+        if (entry.error !== undefined) {
+          if (entry.relPath === '') {
+            rootUnreadable = true;
+          } else {
+            filesSeen += 1;
+            seenRelPaths.add(entry.relPath);
+          }
+          this.upsertFailedFile(
+            root.id,
+            provider,
+            entry.relPath,
+            entry.absPath,
+            entry.size,
+            entry.mtimeMs,
+            '',
+            entry.error,
+          );
+          filesFailed += 1;
+          emitProgress(entry.relPath);
+          continue;
+        }
+
+        filesSeen += 1;
+        seenRelPaths.add(entry.relPath);
+
+        const prev = this.store.getFileFingerprint(root.id, entry.relPath);
+        if (
+          !full &&
+          prev &&
+          prev.size === entry.size &&
+          prev.mtimeMs === entry.mtimeMs &&
+          prev.parseStatus !== 'failed'
+        ) {
+          filesSkipped += 1;
+          emitProgress(entry.relPath);
+          continue;
+        }
+
+        signal?.throwIfAborted();
+
+        let hash: string;
+        try {
+          hash = await hashFileStream(entry.absPath);
+        } catch (err) {
+          if (isAbortError(err, signal)) {
+            throw err;
+          }
+          this.upsertFailedFile(
+            root.id,
+            provider,
+            entry.relPath,
+            entry.absPath,
+            entry.size,
+            entry.mtimeMs,
+            '',
+            formatError(err),
+          );
+          filesFailed += 1;
+          emitProgress(entry.relPath);
+          continue;
+        }
+
+        if (!full && prev && prev.hash === hash && prev.parseStatus !== 'failed') {
+          bytesScanned += entry.size;
+          this.store.updateFileMtime(prev.id, entry.mtimeMs);
+          filesSkipped += 1;
+          emitProgress(entry.relPath);
+          continue;
+        }
+
+        const outcome = await this.parseAndPersistFile(
+          root.id,
+          provider,
+          entry,
+          hash,
+          signal,
+          true,
+        );
+        if (outcome === 'deferred') {
+          deferredFiles.push({ entry, hash });
+          continue;
+        }
+
+        bytesScanned += entry.size;
+        if (outcome === 'parsed') {
+          filesParsed += 1;
+        } else if (outcome === 'fallback') {
+          filesFallback += 1;
+        } else {
+          filesFailed += 1;
+        }
+
+        emitProgress(entry.relPath);
+      }
+
+      for (const deferred of deferredFiles) {
+        signal?.throwIfAborted();
+        const outcome = await this.parseAndPersistFile(
+          root.id,
+          provider,
+          deferred.entry,
+          deferred.hash,
+          signal,
+          false,
+        );
+        bytesScanned += deferred.entry.size;
+        if (outcome === 'parsed') {
+          filesParsed += 1;
+        } else if (outcome === 'fallback') {
+          filesFallback += 1;
+        } else {
+          filesFailed += 1;
+        }
+        emitProgress(deferred.entry.relPath);
+      }
+
+      signal?.throwIfAborted();
+
+      if (!rootUnreadable) {
+        const existingPaths = this.store.listFilePathsForRoot(root.id);
+        const stalePaths = existingPaths.filter((p) => !seenRelPaths.has(p));
+        if (stalePaths.length > 0) {
+          filesDeleted = this.store.deleteFilesByRelPaths(root.id, stalePaths);
+        }
+      }
+
+      this.store.invalidateSnapshots();
+      const finishedAt = new Date().toISOString();
+      this.store.updateRootLastScan(root.id, finishedAt);
+
+      const report = buildReport('completed', finishedAt);
+      this.store.finishScanRun(runId, report);
+      emitProgress('', true);
+      return report;
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        const cancelledReport = buildReport('cancelled', new Date().toISOString());
+        this.store.finishScanRun(runId, cancelledReport);
+        return cancelledReport;
+      }
+      const failedReport = buildReport('failed', new Date().toISOString());
+      this.store.finishScanRun(runId, failedReport);
+      throw err;
+    }
+  }
+
+  async scanSingleFile(
+    rootId: number,
+    rootPath: string,
+    absPath: string,
+  ): Promise<SingleFileScanStatus> {
+    const resolvedRoot = path.resolve(rootPath);
+    const resolvedAbs = path.resolve(absPath);
+    const relPath = toPosixRelPath(resolvedRoot, resolvedAbs);
+
+    if (relPath === '' || relPath.startsWith('../') || path.isAbsolute(relPath)) {
+      return 'skipped';
+    }
+
+    const rootRecord = this.store.listRoots().find((r) => r.id === rootId);
+    const provider =
+      (rootRecord ? this.registry.getById(rootRecord.providerId) : undefined) ??
+      (await this.registry.detectProvider(resolvedRoot));
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolvedAbs);
+    } catch (err) {
+      const code =
+        err instanceof Error && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : undefined;
+      if (code === 'ENOENT') {
+        return 'skipped';
+      }
+      this.upsertFailedFile(
+        rootId,
+        provider,
+        relPath,
+        resolvedAbs,
+        0,
+        0,
+        '',
+        formatError(err),
+      );
+      this.store.invalidateSnapshots();
+      return 'failed';
+    }
+
+    if (!stat.isFile()) {
+      return 'skipped';
+    }
+
+    const prev = this.store.getFileFingerprint(rootId, relPath);
+    if (
+      prev &&
+      prev.size === stat.size &&
+      prev.mtimeMs === stat.mtimeMs &&
+      prev.parseStatus !== 'failed'
+    ) {
+      return 'skipped';
+    }
+
+    let hash: string;
+    try {
+      hash = await hashFileStream(resolvedAbs);
+    } catch (err) {
+      this.upsertFailedFile(
+        rootId,
+        provider,
+        relPath,
+        resolvedAbs,
+        stat.size,
+        stat.mtimeMs,
+        '',
+        formatError(err),
+      );
+      this.store.invalidateSnapshots();
+      return 'failed';
+    }
+
+    if (prev && prev.hash === hash && prev.parseStatus !== 'failed') {
+      this.store.updateFileMtime(prev.id, stat.mtimeMs);
+      return 'skipped';
+    }
+
+    const outcome = await this.parseAndPersistFile(
+      rootId,
+      provider,
+      {
+        absPath: resolvedAbs,
+        relPath,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+      },
+      hash,
+    );
+    this.store.invalidateSnapshots();
+    return outcome === 'deferred' ? 'skipped' : outcome;
+  }
+
+  async scanAllRoots(options?: ScanRootOptions): Promise<ScanReport[]> {
+    const roots = this.store.listRoots();
+    const reports: ScanReport[] = [];
+
+    for (const root of roots) {
+      if (options?.signal?.aborted) {
+        break;
+      }
+      const report = await this.scanRoot(root.path, options);
+      reports.push(report);
+      if (report.status === 'cancelled') {
+        break;
+      }
+    }
+
+    return reports;
+  }
+}
