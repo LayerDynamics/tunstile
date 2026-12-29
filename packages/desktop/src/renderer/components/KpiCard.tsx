@@ -1,4 +1,4 @@
-export type KpiTone = 'default' | 'emerald' | 'amber' | 'rose' | 'indigo';
+export type KpiTone = 'default' | 'emerald' | 'amber' | 'rose' | 'indigo' | 'slate';
 
 export interface KpiCardProps {
   label: string;
@@ -13,6 +13,7 @@ const TONE_CLASSES: Record<KpiTone, string> = {
   amber: 'text-amber-400',
   rose: 'text-rose-400',
   indigo: 'text-indigo-300',
+  slate: 'text-slate-300',
 };
 
 export function KpiCard({ label, value, hint, tone = 'default' }: KpiCardProps) {
@@ -24,7 +25,7 @@ export function KpiCard({ label, value, hint, tone = 'default' }: KpiCardProps) 
       <span className={`text-2xl font-semibold tracking-tight tabular-nums ${TONE_CLASSES[tone]}`}>
         {value}
       </span>
-      {hint && <span className="text-xs text-slate-500">{hint}</span>}
+      {hint && <span className="text-xs text-slate-400">{hint}</span>}
     </div>
   );
 }

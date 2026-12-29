@@ -11,8 +11,11 @@ export interface DonutChartProps {
   size?: number;
   centerLabel?: string;
   centerValue?: string;
+  valueFormatter?: (value: number) => string;
   emptyMessage?: string;
 }
+
+const DEFAULT_VALUE_FORMATTER = new Intl.NumberFormat('en-US');
 
 function safePositive(val: number): number {
   return Number.isFinite(val) && val > 0 ? val : 0;
@@ -25,6 +28,7 @@ export function DonutChart({
   size = 172,
   centerLabel,
   centerValue,
+  valueFormatter = (v) => DEFAULT_VALUE_FORMATTER.format(v),
   emptyMessage = 'No data available',
 }: DonutChartProps) {
   const label = ariaLabel ?? title ?? 'Donut chart';
@@ -39,7 +43,7 @@ export function DonutChart({
             {title}
           </h3>
         )}
-        <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-slate-800 px-4 py-10 text-xs text-slate-500">
+        <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-slate-800 px-4 py-10 text-xs text-slate-400">
           {emptyMessage}
         </div>
       </div>
@@ -62,6 +66,9 @@ export function DonutChart({
       return { ...segment, fraction, dashLength, dashOffset };
     });
 
+  const isCompact = size < 120;
+  const summaryDesc = `${label}: ${rings.length} ${rings.length === 1 ? 'segment' : 'segments'}, total ${valueFormatter(total)}`;
+
   return (
     <div className="panel-card flex h-full flex-col p-4">
       {title && (
@@ -75,8 +82,9 @@ export function DonutChart({
             role="img"
             aria-label={label}
             viewBox={`0 0 ${size} ${size}`}
-            className="h-full w-full -rotate-90"
+            className="h-auto w-full -rotate-90"
           >
+            <desc>{summaryDesc}</desc>
             <circle
               cx={center}
               cy={center}
@@ -85,9 +93,9 @@ export function DonutChart({
               stroke="rgba(148,163,184,0.12)"
               strokeWidth={strokeWidth}
             />
-            {rings.map((ring) => (
+            {rings.map((ring, idx) => (
               <circle
-                key={ring.label}
+                key={`${ring.label}-${idx}`}
                 cx={center}
                 cy={center}
                 r={radius}
@@ -99,7 +107,7 @@ export function DonutChart({
                 strokeLinecap="butt"
               >
                 <title>
-                  {ring.label}: {ring.value} ({(ring.fraction * 100).toFixed(1)}%)
+                  {ring.label}: {valueFormatter(ring.value)} ({(ring.fraction * 100).toFixed(1)}%)
                 </title>
               </circle>
             ))}
@@ -107,12 +115,16 @@ export function DonutChart({
           {(centerLabel || centerValue) && (
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
               {centerValue && (
-                <span className="text-xl font-semibold text-slate-100 tabular-nums">
+                <span
+                  className={`${isCompact ? 'text-xs' : 'text-xl'} font-semibold text-slate-100 tabular-nums`}
+                >
                   {centerValue}
                 </span>
               )}
               {centerLabel && (
-                <span className="text-[11px] uppercase tracking-wider text-slate-400">
+                <span
+                  className={`${isCompact ? 'text-[9px]' : 'text-[11px]'} uppercase tracking-wider text-slate-400`}
+                >
                   {centerLabel}
                 </span>
               )}
@@ -121,10 +133,10 @@ export function DonutChart({
         </div>
 
         <ul className="min-w-[140px] space-y-2 text-xs">
-          {cleaned.map((seg) => {
+          {cleaned.map((seg, idx) => {
             const pct = total > 0 ? (seg.value / total) * 100 : 0;
             return (
-              <li key={seg.label} className="flex items-center justify-between gap-4">
+              <li key={`${seg.label}-${idx}`} className="flex items-center justify-between gap-4">
                 <span className="inline-flex items-center gap-2 capitalize text-slate-300">
                   <span
                     className="h-2.5 w-2.5 rounded-sm"
@@ -133,7 +145,7 @@ export function DonutChart({
                   {seg.label}
                 </span>
                 <span className="font-mono text-slate-400 tabular-nums">
-                  {seg.value} ({pct.toFixed(1)}%)
+                  {valueFormatter(seg.value)} ({pct.toFixed(1)}%)
                 </span>
               </li>
             );

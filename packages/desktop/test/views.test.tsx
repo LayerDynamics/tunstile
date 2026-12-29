@@ -7,10 +7,13 @@ afterEach(() => {
   cleanup();
 });
 import { App } from '../src/renderer/App';
+import { FilterBar } from '../src/renderer/components/FilterBar';
 import { VirtualTable } from '../src/renderer/components/VirtualTable';
+import { formatCompact, formatCurrency } from '../src/renderer/hooks/useMetrics';
 import { EvaluationView } from '../src/renderer/views/EvaluationView';
 import { OverviewView } from '../src/renderer/views/OverviewView';
 import { RootsView } from '../src/renderer/views/RootsView';
+import { SessionDetailView } from '../src/renderer/views/SessionDetailView';
 import type {
   EvaluationSummary,
   OverviewSummary,
@@ -699,5 +702,325 @@ describe('Task 8 review regression tests', () => {
     });
     expect(screen.getByText(/Scanning…/i)).toBeInTheDocument();
     expect(screen.getByText(/Watcher restart failed/i)).toBeInTheDocument();
+  });
+});
+
+describe('Wave 5 hardening regression tests', () => {
+  it('formats compact rounding boundaries and clamps negative zero currency', () => {
+    expect(formatCompact(999_999)).toBe('1.0M');
+    expect(formatCompact(999_500)).toBe('1.0M');
+    expect(formatCompact(999.5)).toBe('1.0k');
+    expect(formatCompact(-0.2)).toBe('0');
+    expect(formatCurrency(-0.001)).toBe('$0.00');
+    expect(formatCurrency(-0.0001)).toBe('$0.00');
+    expect(formatCurrency(0.0012)).toBe('$0.0012');
+    expect(formatCurrency(3.45)).toBe('$3.45');
+  });
+
+  it('gives VirtualTable full ARIA table structure and overflow-x-auto wrapper', () => {
+    const { container, rerender } = render(
+      <VirtualTable
+        ariaLabel="Test grid"
+        rows={[{ id: 1, a: 'hello', b: 'world' }]}
+        getRowKey={(r) => r.id}
+        columns={[
+          { key: 'a', header: 'A', width: '200px', render: (r) => r.a },
+          { key: 'b', header: 'B', width: '300px', render: (r) => r.b },
+        ]}
+      />,
+    );
+
+    const table = screen.getByRole('table', { name: 'Test grid' });
+    expect(table).toHaveAttribute('aria-colcount', '2');
+    expect(table.querySelectorAll('[role="rowgroup"]')).toHaveLength(2);
+    const headerRow = table.querySelector('[role="row"][aria-rowindex="1"]');
+    expect(headerRow).toBeInTheDocument();
+    expect(container.querySelector('.overflow-x-auto')).toBeInTheDocument();
+
+    rerender(
+      <VirtualTable
+        ariaLabel="Test grid"
+        rows={[]}
+        getRowKey={(r: { id: number }) => r.id}
+        emptyMessage="Nothing here"
+        columns={[
+          { key: 'a', header: 'A', render: () => null },
+          { key: 'b', header: 'B', render: () => null },
+        ]}
+      />,
+    );
+    expect(screen.getByRole('cell', { name: 'Nothing here' })).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: 'Test grid' }).querySelectorAll('[role="rowgroup"]')).toHaveLength(2);
+  });
+
+  it('hydrates scan/watch state from getState, preserves watch/ipc errors across scans, and supports nav aria-current + exit SessionDetailView', async () => {
+    let progressCb: ((p: unknown) => void) | undefined;
+    let completeCb: ((r: unknown) => void) | undefined;
+    let watchCb: ((e: unknown) => void) | undefined;
+
+    mockApi.scan.getState = vi.fn().mockResolvedValue({ isScanning: true, watchEnabled: true });
+    mockApi.scan.onProgress = vi.fn((cb) => {
+      progressCb = cb;
+      return () => undefined;
+    });
+    mockApi.scan.onComplete = vi.fn((cb) => {
+      completeCb = cb;
+      return () => undefined;
+    });
+    mockApi.watch.onUpdate = vi.fn((cb) => {
+      watchCb = cb;
+      return () => undefined;
+    });
+
+    render(<App />);
+    expect(await screen.findByText('Scanning…')).toBeInTheDocument();
+    expect(screen.getByText('Watching')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^overview$/i })).toHaveAttribute('aria-current', 'page');
+
+    // Watch error (set_watch) survives subsequent scan progress & completion
+    act(() => {
+      watchCb?.({
+        type: 'error',
+        rootId: 0,
+        relPath: 'set_watch',
+        message: 'Watcher restart failed',
+      });
+    });
+    expect(screen.getByText('Watcher restart failed')).toBeInTheDocument();
+
+    act(() => {
+      progressCb?.({
+        rootId: 1,
+        filesSeen: 3,
+        filesParsed: 2,
+        filesFallback: 0,
+        filesSkipped: 1,
+        filesFailed: 0,
+        bytesScanned: 128,
+        currentFile: 'a.jsonl',
+      });
+      completeCb?.([]);
+    });
+    expect(screen.getByText('Watcher restart failed')).toBeInTheDocument();
+
+    // IPC error must NOT clear isScanning
+    act(() => {
+      progressCb?.({
+        rootId: 1,
+        filesSeen: 4,
+        filesParsed: 1,
+        filesFallback: 0,
+        filesSkipped: 0,
+        filesFailed: 0,
+        bytesScanned: 256,
+        currentFile: 'b.jsonl',
+      });
+    });
+    expect(screen.getByText('Scanning…')).toBeInTheDocument();
+
+    act(() => {
+      watchCb?.({
+        type: 'error',
+        rootId: 0,
+        relPath: 'ipc',
+        message: 'IPC channel timeout',
+      });
+    });
+    expect(screen.getByText('Scanning…')).toBeInTheDocument();
+    expect(screen.getByText('IPC channel timeout')).toBeInTheDocument();
+
+    // Clicking active Evaluation tab exits SessionDetailView
+    const evalBtn = screen.getByRole('button', { name: /^evaluation$/i });
+    fireEvent.click(evalBtn);
+    expect(evalBtn).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(await screen.findByText('sess-alpha-001'));
+    expect(await screen.findByText('Run tests and fix bug')).toBeInTheDocument();
+
+    fireEvent.click(evalBtn);
+    expect(await screen.findByText('Tool Reliability')).toBeInTheDocument();
+  });
+
+  it('validates FilterBar since > until, removes hardcoded codex, and clears workspaceId on provider change', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <FilterBar
+        filters={{}}
+        providers={[]}
+        workspaces={[{ id: 'ws-1', path: '/a', providerId: 'claude' }]}
+        onChange={onChange}
+      />,
+    );
+
+    const providerSelect = screen.getByLabelText(/provider/i);
+    expect(providerSelect.querySelector('option[value="codex"]')).toBeNull();
+
+    rerender(
+      <FilterBar
+        filters={{ providerId: 'claude', workspaceId: 'ws-1', since: '2026-12-20T00:00:00.000Z' }}
+        providers={['claude']}
+        workspaces={[{ id: 'ws-1', path: '/a', providerId: 'claude' }]}
+        onChange={onChange}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/provider/i), { target: { value: '' } });
+    expect(onChange).toHaveBeenCalledWith(
+      expect.not.objectContaining({ workspaceId: 'ws-1' }),
+    );
+
+    onChange.mockClear();
+    fireEvent.change(screen.getByLabelText(/until/i), { target: { value: '2026-12-10' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/since date cannot be after until/i);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('renders unpricedUsageCount warning, incompleteCount hint, and byModel table in OverviewView', async () => {
+    mockApi.metrics.overview = vi.fn().mockResolvedValue({
+      ...sampleOverview,
+      tokenUsageAndCost: {
+        ...sampleOverview.tokenUsageAndCost,
+        unpricedUsageCount: 3,
+      },
+      toolCallsSummary: {
+        ...sampleOverview.toolCallsSummary,
+        incompleteCount: 2,
+      },
+    });
+
+    render(<OverviewView filters={{}} refreshKey={0} />);
+    expect(await screen.findByText(/3 unpriced/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 incomplete/i)).toBeInTheDocument();
+    expect(screen.getByText('Token Usage by Model')).toBeInTheDocument();
+    expect(screen.getByText('gpt-5')).toBeInTheDocument();
+  });
+
+  it('renders Incomplete column, outcome filter, and sessionsState error banner in EvaluationView', async () => {
+    mockApi.metrics.evaluation = vi.fn().mockResolvedValue({
+      ...sampleEvaluation,
+      toolCalls: {
+        ...sampleEvaluation.toolCalls,
+        byTool: [
+          {
+            toolName: 'shell',
+            count: 10,
+            successCount: 7,
+            errorCount: 1,
+            incompleteCount: 2,
+            successRatePct: 70,
+            avgDurationMs: 250,
+          },
+        ],
+      },
+    });
+    mockApi.metrics.sessions = vi.fn().mockRejectedValue(new Error('SQLite busy'));
+
+    render(<EvaluationView filters={{}} refreshKey={0} onSelectSession={vi.fn()} />);
+    expect(await screen.findByRole('columnheader', { name: 'Incomplete' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/SQLite busy/);
+
+    const outcomeSelect = screen.getByLabelText(/filter sessions by outcome/i);
+    fireEvent.change(outcomeSelect, { target: { value: 'failed' } });
+    await waitFor(() => {
+      expect(mockApi.metrics.sessions).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'failed' }),
+      );
+    });
+  });
+
+  it('renders incomplete tool calls as incomplete, renders usage table, and re-queries on refreshKey in SessionDetailView', async () => {
+    mockApi.metrics.sessionDetail = vi.fn().mockResolvedValue({
+      ...sampleSessionDetail,
+      toolCalls: [
+        {
+          id: 2,
+          fileId: 1,
+          eventId: 1,
+          sessionId: 'sess-alpha-001',
+          callId: 'call-2',
+          toolName: 'shell',
+          startedAt: '2026-12-28T10:00:10Z',
+          endedAt: null,
+          durationMs: null,
+          exitStatus: null,
+          isError: false,
+          isRetry: false,
+        },
+      ],
+      totals: {
+        events: 1,
+        toolCalls: 1,
+        usage: 5,
+        artifacts: 0,
+        truncated: true,
+      },
+    });
+
+    const { rerender } = render(
+      <SessionDetailView sessionId="sess-alpha-001" refreshKey={0} onBack={vi.fn()} />,
+    );
+
+    expect(await screen.findByText('incomplete')).toBeInTheDocument();
+    expect(screen.queryByText('ok')).not.toBeInTheDocument();
+    expect(screen.getByText('Usage Breakdown (1 of 5)')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/1 of 5 usage records/i);
+
+    rerender(<SessionDetailView sessionId="sess-alpha-001" refreshKey={1} onBack={vi.fn()} />);
+    await waitFor(() => {
+      expect(mockApi.metrics.sessionDetail).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('surfaces roots/failures errors, submits manual form on Enter, disables Scan while scanning, closes purge confirm on Escape, and sets role=alert on action error', async () => {
+    mockApi.roots.list = vi.fn().mockRejectedValue(new Error('Roots DB error'));
+    mockApi.metrics.parseFailures = vi.fn().mockRejectedValue(new Error('Failures DB error'));
+    mockApi.roots.add = vi.fn().mockRejectedValue(new Error('Permission denied'));
+
+    render(
+      <RootsView
+        onDataChanged={vi.fn()}
+        scanProgress={null}
+        isScanning={false}
+        watchEnabled={false}
+        onToggleWatch={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Failed to load source roots: Roots DB error/)).toBeInTheDocument();
+    expect(await screen.findByText(/Failed to load parse failures: Failures DB error/)).toBeInTheDocument();
+
+    const input = screen.getByLabelText(/manual root path/i);
+    fireEvent.change(input, { target: { value: '/tmp/bad-root' } });
+    fireEvent.submit(input.closest('form')!);
+    const permError = await screen.findByText(/Permission denied/);
+    expect(permError.closest('[role="alert"]')).not.toBeNull();
+
+    // Purge confirm closes on Escape
+    fireEvent.click(screen.getByRole('button', { name: /purge index/i }));
+    expect(screen.getByRole('button', { name: /confirm purge/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('button', { name: /confirm purge/i })).not.toBeInTheDocument();
+
+    // Per-row Scan button is disabled while scanning
+    cleanup();
+    mockApi.roots.list = vi.fn().mockResolvedValue([
+      {
+        id: 1,
+        path: '/Users/dev/.codex',
+        providerId: 'codex',
+        lastScanAt: '2026-12-28T12:00:00Z',
+      },
+    ]);
+    mockApi.metrics.parseFailures = vi.fn().mockResolvedValue({ rows: [], total: 0 });
+    render(
+      <RootsView
+        onDataChanged={vi.fn()}
+        scanProgress={null}
+        isScanning={true}
+        watchEnabled={false}
+        onToggleWatch={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole('button', { name: /^scan$/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^remove$/i })).toBeDisabled();
   });
 });

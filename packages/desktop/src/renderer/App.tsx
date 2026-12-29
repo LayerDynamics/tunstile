@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { QueryFilters, ScanProgress } from '../shared/ipc-types.js';
 import { FilterBar } from './components/FilterBar.js';
 import { useRoots, useWorkspaces } from './hooks/useMetrics.js';
@@ -9,6 +9,11 @@ import { SessionDetailView } from './views/SessionDetailView.js';
 
 type ActiveTab = 'overview' | 'evaluation' | 'roots';
 
+interface WorkerErrorState {
+  source: 'scan' | 'watch' | 'ipc';
+  message: string;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [filters, setFilters] = useState<QueryFilters>({});
@@ -17,38 +22,67 @@ export function App() {
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [watchEnabled, setWatchEnabled] = useState(false);
-  const [workerError, setWorkerError] = useState<string | null>(null);
+  const [workerError, setWorkerError] = useState<WorkerErrorState | null>(null);
+
+  const liveScanEventRef = useRef(false);
+  const liveWatchEventRef = useRef(false);
 
   const workspacesState = useWorkspaces(filters.providerId, refreshKey);
   const rootsState = useRoots(refreshKey);
 
   useEffect(() => {
+    let mounted = true;
+    const getState = window.turnstile.scan.getState;
+    if (typeof getState === 'function') {
+      getState()
+        .then((state) => {
+          if (!mounted || !state) return;
+          if (!liveScanEventRef.current) {
+            setIsScanning(Boolean(state.isScanning));
+          }
+          if (!liveWatchEventRef.current) {
+            setWatchEnabled(Boolean(state.watchEnabled));
+          }
+        })
+        .catch(() => undefined);
+    }
+
     const offProgress = window.turnstile.scan.onProgress((progress) => {
+      liveScanEventRef.current = true;
       setIsScanning(true);
-      setWorkerError(null);
+      setWorkerError((prev) => (prev?.source === 'scan' ? null : prev));
       setScanProgress(progress);
     });
     const offComplete = window.turnstile.scan.onComplete(() => {
+      liveScanEventRef.current = true;
       setIsScanning(false);
-      setWorkerError(null);
+      setWorkerError((prev) => (prev?.source === 'scan' ? null : prev));
       setRefreshKey((k) => k + 1);
     });
     const offWatch = window.turnstile.watch.onUpdate((event) => {
       if (event.type === 'error') {
-        if (event.rootId === 0 && event.relPath !== 'set_watch') {
+        if (event.relPath === 'scan' || event.relPath === 'worker_exit') {
+          liveScanEventRef.current = true;
           setIsScanning(false);
           setScanProgress(null);
         }
         if (event.relPath === 'worker_exit') {
+          liveWatchEventRef.current = true;
           setWatchEnabled(false);
         }
-        setWorkerError(event.message ?? 'Background worker encountered an error.');
+        const source: WorkerErrorState['source'] =
+          event.relPath === 'scan' ? 'scan' : event.relPath === 'ipc' ? 'ipc' : 'watch';
+        setWorkerError({
+          source,
+          message: event.message ?? 'Background worker encountered an error.',
+        });
         return;
       }
       setRefreshKey((k) => k + 1);
     });
 
     return () => {
+      mounted = false;
       offProgress();
       offComplete();
       offWatch();
@@ -56,6 +90,8 @@ export function App() {
   }, []);
 
   const handlePurged = () => {
+    liveScanEventRef.current = true;
+    liveWatchEventRef.current = true;
     setWatchEnabled(false);
     setIsScanning(false);
     setScanProgress(null);
@@ -63,20 +99,22 @@ export function App() {
   };
 
   const handleToggleWatch = async (enabled: boolean) => {
+    liveWatchEventRef.current = true;
     try {
       const applied = await window.turnstile.watch.set(enabled);
       setWatchEnabled(applied);
     } catch (err) {
       setWatchEnabled(false);
-      setWorkerError(err instanceof Error ? err.message : String(err));
+      setWorkerError({
+        source: 'ipc',
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
   const handleSelectTab = (tab: ActiveTab) => {
     setActiveTab(tab);
-    if (tab !== 'evaluation') {
-      setSelectedSessionId(null);
-    }
+    setSelectedSessionId(null);
   };
 
   const providers = (rootsState.data ?? []).map((r) => r.providerId);
@@ -121,6 +159,7 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => handleSelectTab(item.id)}
                   className={`rounded-lg px-3 py-1.5 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-indigo-500/40 ${
                     active
@@ -146,12 +185,12 @@ export function App() {
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
               watchEnabled
                 ? 'border-emerald-500/35 bg-emerald-950/40 text-emerald-300'
-                : 'border-slate-800 bg-slate-900 text-slate-500'
+                : 'border-slate-800 bg-slate-900 text-slate-400'
             }`}
           >
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                watchEnabled ? 'bg-emerald-400' : 'bg-slate-600'
+                watchEnabled ? 'bg-emerald-400' : 'bg-slate-500'
               }`}
             />
             {watchEnabled ? 'Watching' : 'Watch off'}
@@ -168,12 +207,25 @@ export function App() {
         />
       )}
 
+      {(rootsState.error || workspacesState.error) && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-950/40 px-6 py-2 text-xs text-amber-100"
+        >
+          <span>
+            {rootsState.error && `Failed to load source roots: ${rootsState.error}`}
+            {rootsState.error && workspacesState.error && ' · '}
+            {workspacesState.error && `Failed to load workspaces: ${workspacesState.error}`}
+          </span>
+        </div>
+      )}
+
       {workerError && (
         <div
           role="alert"
           className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/40 bg-rose-950/50 px-6 py-2.5 text-xs text-rose-100"
         >
-          <span>{workerError}</span>
+          <span>{workerError.message}</span>
           <button
             type="button"
             onClick={() => setWorkerError(null)}
@@ -205,6 +257,7 @@ export function App() {
           {activeTab === 'evaluation' && selectedSessionId && (
             <SessionDetailView
               sessionId={selectedSessionId}
+              refreshKey={refreshKey}
               onBack={() => setSelectedSessionId(null)}
             />
           )}

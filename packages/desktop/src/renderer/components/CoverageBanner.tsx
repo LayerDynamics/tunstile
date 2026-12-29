@@ -1,4 +1,4 @@
-import type { AdapterCoverage } from '@turnstile/core';
+import type { AdapterCoverage } from '../../shared/ipc-types.js';
 
 export interface CoverageBannerProps {
   coverage: readonly AdapterCoverage[];

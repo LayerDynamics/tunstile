@@ -1,6 +1,6 @@
 import type { QueryFilters } from '../../shared/ipc-types.js';
 import { CoverageBanner } from '../components/CoverageBanner.js';
-import { KpiCard } from '../components/KpiCard.js';
+import { KpiCard, type KpiTone } from '../components/KpiCard.js';
 import { VirtualTable } from '../components/VirtualTable.js';
 import { BarChart } from '../components/charts/BarChart.js';
 import { DonutChart } from '../components/charts/DonutChart.js';
@@ -48,7 +48,10 @@ export function OverviewView({
 
   if (error) {
     return (
-      <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-5 text-sm text-rose-200">
+      <div
+        role="alert"
+        className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-5 text-sm text-rose-200"
+      >
         Failed to load overview metrics: {error}
       </div>
     );
@@ -62,6 +65,25 @@ export function OverviewView({
     data.tokenUsageAndCost.totalIn +
     data.tokenUsageAndCost.totalOut +
     data.tokenUsageAndCost.totalReasoning;
+
+  const completionTone: KpiTone =
+    data.totalSessions === 0
+      ? 'slate'
+      : data.outcomeRates.completedPct >= 75
+        ? 'emerald'
+        : data.outcomeRates.completedPct >= 50
+          ? 'amber'
+          : 'rose';
+
+  const costHint =
+    data.tokenUsageAndCost.unpricedUsageCount > 0
+      ? `${data.tokenUsageAndCost.unpricedUsageCount} unpriced · local estimate`
+      : 'Local estimate';
+
+  const toolCallsHint =
+    data.toolCallsSummary.incompleteCount > 0
+      ? `${data.toolCallsSummary.errorCount} errors · ${data.toolCallsSummary.incompleteCount} incomplete`
+      : `${data.toolCallsSummary.errorCount} errors`;
 
   const outcomeSegments = [
     { label: 'completed', value: data.outcomeRates.completed, color: '#10b981' },
@@ -87,7 +109,7 @@ export function OverviewView({
   }));
 
   const costBars = data.tokenUsageAndCost.byDay.map((d) => ({
-    label: d.day.length > 10 ? d.day.slice(5, 10) : d.day,
+    label: d.day,
     value: d.costUsd,
     color: '#10b981',
     meta: `${formatCompact(d.tokensIn + d.tokensOut)} tokens`,
@@ -110,7 +132,7 @@ export function OverviewView({
           label="Completion Rate"
           value={formatPct(data.outcomeRates.completedPct)}
           hint={`${data.outcomeRates.completed} completed`}
-          tone="emerald"
+          tone={completionTone}
         />
         <KpiCard
           label="Total Tokens"
@@ -120,17 +142,24 @@ export function OverviewView({
         <KpiCard
           label="Estimated Cost"
           value={formatCurrency(data.tokenUsageAndCost.totalCostUsd)}
-          hint="Local estimate"
+          hint={costHint}
+          tone={data.tokenUsageAndCost.unpricedUsageCount > 0 ? 'amber' : 'default'}
         />
         <KpiCard
           label="Tool Calls"
           value={formatNumber(data.toolCallsSummary.total)}
-          hint={`${data.toolCallsSummary.errorCount} errors`}
+          hint={toolCallsHint}
         />
         <KpiCard
           label="Tool Success"
           value={formatPct(data.toolCallsSummary.successRatePct)}
-          tone={data.toolCallsSummary.successRatePct >= 90 ? 'emerald' : 'amber'}
+          tone={
+            data.toolCallsSummary.total === 0
+              ? 'slate'
+              : data.toolCallsSummary.successRatePct >= 90
+                ? 'emerald'
+                : 'amber'
+          }
         />
       </div>
 
@@ -176,9 +205,105 @@ export function OverviewView({
       <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Token Usage by Model
+          </h2>
+          <span className="text-[11px] text-slate-400 tabular-nums">
+            {data.tokenUsageAndCost.byModel.length} models
+          </span>
+        </div>
+        <VirtualTable
+          ariaLabel="Token usage by model"
+          rows={data.tokenUsageAndCost.byModel}
+          getRowKey={(row) => row.model}
+          viewportHeight={220}
+          emptyMessage="No model usage recorded for the selected filters."
+          columns={[
+            {
+              key: 'model',
+              header: 'Model',
+              width: 'minmax(180px, 2fr)',
+              render: (row) => (
+                <span className="truncate font-mono text-xs text-slate-100" title={row.model}>
+                  {row.model}
+                </span>
+              ),
+            },
+            {
+              key: 'tokensIn',
+              header: 'Input',
+              width: '96px',
+              align: 'right',
+              render: (row) => (
+                <span className="font-mono tabular-nums">{formatCompact(row.tokensIn)}</span>
+              ),
+            },
+            {
+              key: 'tokensCachedIn',
+              header: 'Cached In',
+              width: '96px',
+              align: 'right',
+              render: (row) => (
+                <span className="font-mono tabular-nums text-slate-400">
+                  {formatCompact(row.tokensCachedIn)}
+                </span>
+              ),
+            },
+            {
+              key: 'tokensOut',
+              header: 'Output',
+              width: '96px',
+              align: 'right',
+              render: (row) => (
+                <span className="font-mono tabular-nums">{formatCompact(row.tokensOut)}</span>
+              ),
+            },
+            {
+              key: 'tokensReasoning',
+              header: 'Reasoning',
+              width: '96px',
+              align: 'right',
+              render: (row) => (
+                <span className="font-mono tabular-nums text-slate-400">
+                  {formatCompact(row.tokensReasoning)}
+                </span>
+              ),
+            },
+            {
+              key: 'unpriced',
+              header: 'Unpriced',
+              width: '84px',
+              align: 'right',
+              render: (row) => (
+                <span
+                  className={`font-mono tabular-nums ${
+                    row.unpricedUsageCount > 0 ? 'text-amber-400' : 'text-slate-400'
+                  }`}
+                >
+                  {formatNumber(row.unpricedUsageCount)}
+                </span>
+              ),
+            },
+            {
+              key: 'cost',
+              header: 'Cost',
+              width: '96px',
+              align: 'right',
+              render: (row) => (
+                <span className="font-mono tabular-nums text-emerald-400">
+                  {formatCurrency(row.costUsd)}
+                </span>
+              ),
+            },
+          ]}
+        />
+      </section>
+
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Activity per Workspace
           </h2>
-          <span className="text-[11px] text-slate-500 tabular-nums">
+          <span className="text-[11px] text-slate-400 tabular-nums">
             {data.activityPerWorkspace.length} workspaces
           </span>
         </div>

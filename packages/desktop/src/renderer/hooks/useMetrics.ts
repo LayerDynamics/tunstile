@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   EvaluationSummary,
   ListParseFailuresFilters,
@@ -16,11 +16,31 @@ export interface AsyncState<T> {
   data: T | null;
   loading: boolean;
   error: string | null;
+  stale: boolean;
   reload: () => void;
 }
 
-function filtersKey(filters: unknown): string {
-  return JSON.stringify(filters ?? {});
+const NUMBER_FORMATTER = new Intl.NumberFormat('en-US');
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalize(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function filtersKey(filters: unknown): string {
+  return JSON.stringify(canonicalize(filters ?? {}));
 }
 
 function useAsyncQuery<T>(
@@ -29,9 +49,16 @@ function useAsyncQuery<T>(
   refreshKey = 0,
 ): AsyncState<T> {
   const [data, setData] = useState<T | null>(null);
+  const [dataKey, setDataKey] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [localTick, setLocalTick] = useState(0);
+  const fetcherRef = useRef(fetcher);
+  const loadedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    fetcherRef.current = fetcher;
+  });
 
   const reload = useCallback(() => {
     setLocalTick((t) => t + 1);
@@ -41,15 +68,25 @@ function useAsyncQuery<T>(
     let active = true;
     setLoading(true);
     setError(null);
-    fetcher()
+    if (loadedKeyRef.current !== depsKey) {
+      setData(null);
+    }
+
+    fetcherRef
+      .current()
       .then((result) => {
         if (active) {
+          loadedKeyRef.current = depsKey;
           setData(result);
+          setDataKey(depsKey);
         }
       })
       .catch((err: unknown) => {
         if (active) {
+          loadedKeyRef.current = depsKey;
           setError(err instanceof Error ? err.message : String(err));
+          setData(null);
+          setDataKey(depsKey);
         }
       })
       .finally(() => {
@@ -61,10 +98,13 @@ function useAsyncQuery<T>(
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [depsKey, refreshKey, localTick]);
 
-  return { data, loading, error, reload };
+  const keyMatches = dataKey === depsKey;
+  const visibleData = keyMatches ? data : null;
+  const stale = loading && visibleData !== null;
+
+  return { data: visibleData, loading, error: keyMatches ? error : null, stale, reload };
 }
 
 export function useOverview(
@@ -131,19 +171,28 @@ export function useRoots(refreshKey = 0): AsyncState<SourceRootRecord[]> {
 
 export function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return '0';
-  return new Intl.NumberFormat('en-US').format(value);
+  return NUMBER_FORMATTER.format(value);
 }
 
 export function formatCompact(value: number): string {
   if (!Number.isFinite(value)) return '0';
-  if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
-  return String(Math.round(value));
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (abs >= 999_500) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
+  if (abs >= 999.5) return `${sign}${(abs / 1_000).toFixed(1)}k`;
+  const rounded = Math.round(abs);
+  return rounded === 0 ? '0' : `${sign}${rounded}`;
 }
 
 export function formatCurrency(value: number): string {
   if (!Number.isFinite(value)) return '$0.00';
-  return `$${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)}`;
+  const abs = Math.abs(value);
+  if (value === 0 || (value < 0 && abs < 0.005)) return '$0.00';
+  if (value > 0 && value < 0.01) {
+    return value < 0.00005 ? '$0.00' : `$${value.toFixed(4)}`;
+  }
+  const sign = value < 0 ? '-' : '';
+  return `${sign}$${abs.toFixed(2)}`;
 }
 
 export function formatPct(value: number): string {
