@@ -2,9 +2,30 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { METRIC_NAMES } from '@turnstile/core';
 import { runCli } from '../src/cli.js';
+
+const mockHideDesktop = vi.hoisted(() => ({ value: false }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: (targetPath: import('node:fs').PathLike) => {
+      if (mockHideDesktop.value) {
+        const text = String(targetPath);
+        if (
+          text.includes('Turnstile.app') ||
+          /[\\/]desktop[\\/](package\.json|dist(?:-electron)?[\\/]main[\\/]index\.js)$/.test(text)
+        ) {
+          return false;
+        }
+      }
+      return actual.existsSync(targetPath);
+    },
+  };
+});
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = path.resolve(THIS_DIR, '../../../fixtures/codex-sample');
@@ -265,8 +286,14 @@ describe('@turnstile/cli', () => {
   });
 
   it('handles ui when desktop is not built and handles invalid args / help', async () => {
+    mockHideDesktop.value = true;
     const capUi = createCapturedIo();
-    const codeUi = await runCli(['ui'], capUi.io);
+    let codeUi: number;
+    try {
+      codeUi = await runCli(['ui'], capUi.io);
+    } finally {
+      mockHideDesktop.value = false;
+    }
     expect(codeUi).toBe(1);
     expect(capUi.stderr.length).toBeGreaterThan(0);
 

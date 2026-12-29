@@ -13,8 +13,8 @@
     "build": "pnpm run build:node && pnpm run build:preload && pnpm run build:renderer",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "test": "vitest run",
-    "package:mac:dir": "electron-builder --mac dir --arm64",
-    "package:mac": "electron-builder --mac dmg dir --arm64"
+    "package:mac:dir": "node scripts/stage-app.mjs && electron-builder --mac dir --arm64",
+    "package:mac": "node scripts/stage-app.mjs && electron-builder --mac dmg dir --arm64"
   },
   "dependencies": {
     "@turnstile/core": "workspace:*",
