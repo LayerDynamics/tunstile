@@ -15,7 +15,7 @@
 | 2 | M1 | Secret redactor & `better-sqlite3` IndexStore | Done | `21c3c3a` | 58/58 pass (`paths`, `redact`, `store`), typecheck & build pass | 12 tables, 10 indexes, 0o600 perms incl. post-VACUUM |
 | 3 | M1 | Streaming walker, SHA-256 hasher, root discoverer | Done | `241e56f` | 70/70 pass (`walker.test.ts`: 12/12), typecheck & build pass | `0o555` read-only & symlink cycle tests pass |
 | 4 | M2 | Adapter registry, JSONL streamer, Generic & Codex adapters | Done | `8297b24`, `9508d5d` | 92/92 core pass (`adapters.test.ts`: 17/17), typecheck & build pass | Golden fixture `fixtures/codex-sample/` (7/8 = 87.5%) |
-| 5 | M2 | Incremental `ScanOrchestrator` & `chokidar` `RootWatcher` | Pending | — | — | — |
+| 5 | M2 | Incremental `ScanOrchestrator` & `chokidar` `RootWatcher` | Done | `2c7606e`, `35b49d3` | 107/107 core pass (`scan-engine`: 14, `watcher`: 1), typecheck & build pass | Stub session EOF check, unreadable subdir guard, bounded warnings |
 | 6 | M2 | SQL `MetricsEngine` & JSON/CSV exporter | Pending | — | — | — |
 | 7 | M3 | `@turnstile/cli` package | Pending | — | — | — |
 | 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Pending | — | — | — |
