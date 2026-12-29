@@ -505,4 +505,33 @@ describe('CodexAdapter', () => {
     expect(historyMerged.warnings).toHaveLength(101);
     expect(historyMerged.warnings?.[100]).toContain('suppressed');
   });
+
+  it('guards against out-of-range numeric timestamps and redacts secrets in warnings', async () => {
+    const dir = await makeTempDir();
+    const adapter = new CodexAdapter();
+    const secret = 'sk-proj-abcdefghijklmnopqrstuvwxyz999999';
+    const rel = 'sessions/rollout-2026-12-28T00-00-00-safe-sess.jsonl';
+    const lines = [
+      JSON.stringify({
+        timestamp: 1e20,
+        type: 'session_meta',
+        payload: { id: 'safe-sess', cwd: '/repo/a' },
+      }),
+      JSON.stringify({
+        timestamp: 1735344000,
+        type: 'session_meta',
+        payload: { id: secret, cwd: '/repo/a' },
+      }),
+    ].join('\n');
+
+    await fsp.mkdir(path.join(dir, 'sessions'), { recursive: true });
+    await fsp.writeFile(path.join(dir, rel), `${lines}\n`);
+    const file = await makeFileInput(dir, rel, 17);
+    const merged = mergeBundles(await collectBundles(adapter.parse(file)));
+
+    expect(merged.sessions).toHaveLength(1);
+    expect(merged.warnings).toHaveLength(1);
+    expect(merged.warnings?.[0]).toContain('[REDACTED:OPENAI_KEY]');
+    expect(merged.warnings?.[0]).not.toContain(secret);
+  });
 });

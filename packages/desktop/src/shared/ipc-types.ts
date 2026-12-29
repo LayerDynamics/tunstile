@@ -9,6 +9,7 @@ import type {
   ScanProgress,
   ScanReport,
   SessionDetail,
+  SessionDetailOptions,
   SessionListItem,
   SourceRootRecord,
   WatchUpdateEvent,
@@ -91,7 +92,10 @@ export interface TurnstileApi {
     sessions(
       filters?: ListSessionsFilters,
     ): Promise<{ rows: SessionListItem[]; total: number }>;
-    sessionDetail(sessionId: string): Promise<SessionDetail | null>;
+    sessionDetail(
+      sessionId: string,
+      options?: SessionDetailOptions,
+    ): Promise<SessionDetail | null>;
     parseFailures(
       filters?: ListParseFailuresFilters,
     ): Promise<{ rows: ParseFailureItem[]; total: number }>;
@@ -113,6 +117,7 @@ export type {
   ScanProgress,
   ScanReport,
   SessionDetail,
+  SessionDetailOptions,
   SessionListItem,
   SourceRootRecord,
   WatchUpdateEvent,

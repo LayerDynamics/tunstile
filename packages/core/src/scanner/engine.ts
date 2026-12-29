@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { AdapterFileInput, ProviderAdapter } from '../adapters/types.js';
 import type { IndexStore } from '../db/store.js';
+import { redactSecrets } from '../security/redact.js';
 import type {
   ExtractedFileBundle,
   ParseStatus,
@@ -27,6 +28,10 @@ export type SingleFileScanStatus = 'parsed' | 'fallback' | 'skipped' | 'failed';
 
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function sanitizeParseError(message: string): string {
+  return redactSecrets(message, MAX_WARNING_CHARS).text;
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -174,7 +179,7 @@ export class ScanOrchestrator {
       mtimeMs,
       hash,
       parseStatus: 'failed',
-      parseError: errorMessage,
+      parseError: sanitizeParseError(errorMessage),
       adapterId: provider.id,
       adapterVersion: provider.schemaVersion,
       excerpt: null,
@@ -281,11 +286,7 @@ export class ScanOrchestrator {
       }
 
       if (warnings.length > 0) {
-        const joined = warnings.join('; ');
-        const warningSummary =
-          joined.length > MAX_WARNING_CHARS
-            ? `${joined.slice(0, MAX_WARNING_CHARS - 1)}…`
-            : joined;
+        const warningSummary = sanitizeParseError(warnings.join('; '));
         this.store.upsertFileMeta({
           ...fileMetaBase,
           parseStatus: targetStatus,
@@ -307,7 +308,7 @@ export class ScanOrchestrator {
       this.store.upsertFileMeta({
         ...fileMetaBase,
         parseStatus: 'failed',
-        parseError: formatError(err),
+        parseError: sanitizeParseError(formatError(err)),
         excerpt: fileExcerpt,
         updatedAt: new Date().toISOString(),
       });

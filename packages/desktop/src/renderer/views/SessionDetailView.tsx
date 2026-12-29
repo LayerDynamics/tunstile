@@ -109,9 +109,33 @@ export function SessionDetailView({ sessionId, onBack }: SessionDetailViewProps)
           </div>
 
           <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Tool Calls ({data.toolCalls.length})
-            </h3>
+            {data.totals.truncated && (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-3.5 py-2 text-xs text-amber-200"
+              >
+                Showing first rows for this session to keep memory bounded (
+                {data.events.length} of {data.totals.events} events,{' '}
+                {data.toolCalls.length} of {data.totals.toolCalls} tool calls,{' '}
+                {data.usage.length} of {data.totals.usage} usage records,{' '}
+                {data.artifacts.length} of {data.totals.artifacts} artifacts). KPI totals above
+                reflect the full session.
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Tool Calls ({data.toolCalls.length}
+                {data.toolCalls.length < data.totals.toolCalls
+                  ? ` of ${data.totals.toolCalls}`
+                  : ''}
+                )
+              </h3>
+              {data.toolCalls.length < data.totals.toolCalls && (
+                <span className="text-[11px] text-amber-300/90 tabular-nums">
+                  Showing first {data.toolCalls.length} of {data.totals.toolCalls}
+                </span>
+              )}
+            </div>
             <VirtualTable
               ariaLabel="Session tool calls"
               rows={data.toolCalls}
@@ -176,9 +200,17 @@ export function SessionDetailView({ sessionId, onBack }: SessionDetailViewProps)
           </section>
 
           <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Event Timeline ({data.events.length})
-            </h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Event Timeline ({data.events.length}
+                {data.events.length < data.totals.events ? ` of ${data.totals.events}` : ''})
+              </h3>
+              {data.events.length < data.totals.events && (
+                <span className="text-[11px] text-amber-300/90 tabular-nums">
+                  Showing first {data.events.length} of {data.totals.events}
+                </span>
+              )}
+            </div>
             <VirtualTable
               ariaLabel="Session event timeline"
               rows={data.events}
@@ -235,9 +267,20 @@ export function SessionDetailView({ sessionId, onBack }: SessionDetailViewProps)
 
           {data.artifacts.length > 0 && (
             <section className="space-y-2.5">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Linked Artifacts ({data.artifacts.length})
-              </h3>
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Linked Artifacts ({data.artifacts.length}
+                  {data.artifacts.length < data.totals.artifacts
+                    ? ` of ${data.totals.artifacts}`
+                    : ''}
+                  )
+                </h3>
+                {data.artifacts.length < data.totals.artifacts && (
+                  <span className="text-[11px] text-amber-300/90 tabular-nums">
+                    Showing first {data.artifacts.length} of {data.totals.artifacts}
+                  </span>
+                )}
+              </div>
               <VirtualTable
                 ariaLabel="Session artifacts"
                 rows={data.artifacts}

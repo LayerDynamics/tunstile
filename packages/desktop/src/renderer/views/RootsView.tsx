@@ -296,8 +296,9 @@ export function RootsView({
                   </button>
                   <button
                     type="button"
+                    disabled={isScanning}
                     onClick={() => handleRemoveRoot(row.id)}
-                    className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                    className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Remove
                   </button>
@@ -418,7 +419,11 @@ export function RootsView({
             Parse Failures
           </h2>
           <span className="text-[11px] text-slate-500 tabular-nums">
-            {failuresState.data ? `${failuresState.data.total} failed files` : 'Loading…'}
+            {failuresState.data
+              ? failures.length < failuresState.data.total
+                ? `Showing first ${failures.length} of ${failuresState.data.total}`
+                : `${failuresState.data.total} failed files`
+              : 'Loading…'}
           </span>
         </div>
         <VirtualTable

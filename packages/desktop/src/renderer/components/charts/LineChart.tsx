@@ -1,3 +1,5 @@
+import { useId } from 'react';
+
 export interface LineChartPoint {
   label: string;
   value: number;
@@ -35,6 +37,7 @@ export function LineChart({
   emptyMessage = 'No trend data available',
 }: LineChartProps) {
   const label = ariaLabel ?? title ?? 'Line chart';
+  const reactId = useId();
 
   if (data.length === 0) {
     return (
@@ -87,7 +90,7 @@ export function LineChart({
       : '';
 
   const yTicks = [0, 0.5, 1];
-  const gradientId = `line-grad-${label.replace(/[^a-zA-Z0-9]/g, '').slice(0, 20) || 'default'}`;
+  const gradientId = `line-grad-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <div className="panel-card flex h-full flex-col p-4">

@@ -143,7 +143,10 @@ function parseTimestamp(value: unknown): string | null {
   }
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e12 ? value * 1000 : value;
-    return new Date(ms).toISOString();
+    if (Number.isFinite(ms) && Math.abs(ms) <= 8.64e15) {
+      return new Date(ms).toISOString();
+    }
+    return null;
   }
   return null;
 }
@@ -380,7 +383,7 @@ export class CodexAdapter implements ProviderAdapter {
 
     const pushWarning = (msg: string): void => {
       if (emittedWarnings < MAX_WARNINGS) {
-        warnings.push(msg);
+        warnings.push(redactSecrets(msg, EXCERPT_MAX_CHARS).text);
         emittedWarnings += 1;
       } else if (!warningOverflowRecorded) {
         warningOverflowRecorded = true;
@@ -474,7 +477,7 @@ export class CodexAdapter implements ProviderAdapter {
 
     const pushWarning = (msg: string): void => {
       if (emittedWarnings < MAX_WARNINGS) {
-        warnings.push(msg);
+        warnings.push(redactSecrets(msg, EXCERPT_MAX_CHARS).text);
         emittedWarnings += 1;
       } else if (!warningOverflowRecorded) {
         warningOverflowRecorded = true;

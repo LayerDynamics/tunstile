@@ -120,6 +120,7 @@ export function registerIpcHandlers(options: {
 
   let worker: UtilityProcess | null = null;
   let watchEnabled = false;
+  let isScanning = false;
   const intentionalKills = new Set<UtilityProcess>();
 
   function broadcast(channel: string, payload: unknown): void {
@@ -144,15 +145,20 @@ export function registerIpcHandlers(options: {
       }
       switch (event.type) {
         case 'scan_progress':
+          isScanning = true;
           broadcast(IPC_CHANNELS.SCAN_PROGRESS, event.progress);
           break;
         case 'scan_complete':
+          isScanning = false;
           broadcast(IPC_CHANNELS.SCAN_COMPLETE, event.reports);
           break;
         case 'watch_update':
           broadcast(IPC_CHANNELS.WATCH_UPDATE, event.event);
           break;
         case 'error':
+          if (event.context !== 'set_watch') {
+            isScanning = false;
+          }
           broadcast(IPC_CHANNELS.WATCH_UPDATE, {
             type: 'error',
             rootId: 0,
@@ -167,6 +173,7 @@ export function registerIpcHandlers(options: {
       const wasIntentional = intentionalKills.delete(child);
       if (worker === child) {
         worker = null;
+        isScanning = false;
       }
       if (!wasIntentional) {
         watchEnabled = false;
@@ -202,6 +209,7 @@ export function registerIpcHandlers(options: {
         if (worker === current) {
           worker = null;
         }
+        isScanning = false;
         resolve();
       };
       const timer = setTimeout(done, timeoutMs);
@@ -274,18 +282,26 @@ export function registerIpcHandlers(options: {
     return discoverAgentRoots(parentDir, { maxDepth: 3 });
   });
 
-  handle(IPC_CHANNELS.ROOTS_REMOVE, (rawRootId: unknown) => {
+  handle(IPC_CHANNELS.ROOTS_REMOVE, async (rawRootId: unknown) => {
     if (typeof rawRootId !== 'number' || !Number.isInteger(rawRootId) || rawRootId <= 0) {
       throw new Error('Invalid rootId.');
     }
+    const wasScanning = isScanning;
+    if (isScanning || watchEnabled) {
+      await killWorkerAndWait();
+    }
     store.removeRoot(rawRootId);
-    if (watchEnabled) {
+    if (wasScanning) {
+      broadcast(IPC_CHANNELS.SCAN_COMPLETE, []);
+    }
+    if (watchEnabled && store.listRoots().length > 0) {
       sendToWorker({ type: 'set_watch', enabled: true });
     }
   });
 
   handle(IPC_CHANNELS.ROOTS_PURGE_ALL, async () => {
     watchEnabled = false;
+    isScanning = false;
     await killWorkerAndWait();
     store.purgeAll();
   });
@@ -301,6 +317,7 @@ export function registerIpcHandlers(options: {
       if (opts.full !== undefined) {
         cmd.full = Boolean(opts.full);
       }
+      isScanning = true;
       sendToWorker(cmd);
       return;
     }
@@ -308,6 +325,7 @@ export function registerIpcHandlers(options: {
     if (opts.full !== undefined) {
       cmd.full = Boolean(opts.full);
     }
+    isScanning = true;
     sendToWorker(cmd);
   });
 
@@ -335,11 +353,18 @@ export function registerIpcHandlers(options: {
     engine.listSessions(sanitizeListSessionsFilters(rawFilters)),
   );
 
-  handle(IPC_CHANNELS.METRICS_SESSION_DETAIL, (rawSessionId: unknown) => {
+  handle(IPC_CHANNELS.METRICS_SESSION_DETAIL, (rawSessionId: unknown, rawOptions: unknown) => {
     if (typeof rawSessionId !== 'string' || rawSessionId.trim().length === 0) {
       return null;
     }
-    return engine.getSessionDetail(rawSessionId.trim());
+    let detailOptions: { limit?: number } | undefined;
+    if (typeof rawOptions === 'object' && rawOptions !== null) {
+      const rawLimit = (rawOptions as Record<string, unknown>).limit;
+      if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0) {
+        detailOptions = { limit: Math.max(1, Math.min(500, Math.trunc(rawLimit))) };
+      }
+    }
+    return engine.getSessionDetail(rawSessionId.trim(), detailOptions);
   });
 
   handle(IPC_CHANNELS.METRICS_PARSE_FAILURES, (rawFilters: unknown) =>

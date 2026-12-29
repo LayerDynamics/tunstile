@@ -65,6 +65,25 @@ describe('security/redact', () => {
       expect(res.redactedCount).toBe(1);
     });
 
+    it('redacts truncated PEM private keys missing an END marker (short and >4 KiB)', () => {
+      const shortTruncated = [
+        'header',
+        '-----BEGIN PRIVATE KEY-----',
+        'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ',
+      ].join('\n');
+      const shortRes = redactSecrets(shortTruncated);
+      expect(shortRes.text).toBe('header\n[REDACTED:PEM_KEY]');
+      expect(shortRes.redactedCount).toBe(1);
+      expect(shortRes.text).not.toContain('MIIEvQIBADAN');
+
+      const largeBody = 'A'.repeat(5000);
+      const largeTruncated = `-----BEGIN EC PRIVATE KEY-----\n${largeBody}`;
+      const largeRes = redactSecrets(largeTruncated, 512);
+      expect(largeRes.text).toBe('[REDACTED:PEM_KEY]');
+      expect(largeRes.redactedCount).toBe(1);
+      expect(largeRes.text).not.toContain('AAAA');
+    });
+
     it('redacts Anthropic keys before generic OpenAI sk- keys', () => {
       const antKey = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345';
       const res = redactSecrets(`ANTHROPIC_API_KEY=${antKey}`);

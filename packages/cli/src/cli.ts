@@ -522,7 +522,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
         if (opts.out !== undefined) {
           const outPath = path.resolve(opts.out);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
-          fs.writeFileSync(outPath, content, 'utf8');
+          fs.writeFileSync(outPath, content, { encoding: 'utf8', mode: 0o600 });
           writeOut(`Exported ${format} to ${outPath}\n`);
         } else {
           writeOut(content);

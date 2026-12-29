@@ -323,11 +323,84 @@ describe('MetricsEngine (golden fixture integration)', () => {
     expect(detail!.toolCalls).toHaveLength(2);
     expect(detail!.toolCalls.every((tc) => typeof tc.isError === 'boolean')).toBe(true);
     expect(detail!.usage).toHaveLength(1);
-    expect(typeof detail!.usage[0]?.costIsEstimated).toBe('boolean');
+    expect(detail!.usage[0]?.costIsEstimated).toBe(true);
     expect(detail!.events.length).toBeGreaterThan(0);
+    expect(detail!.totals).toEqual({
+      events: detail!.events.length,
+      toolCalls: 2,
+      usage: 1,
+      artifacts: 0,
+      truncated: false,
+    });
     expect(JSON.stringify(detail)).not.toContain(AUTH_SECRET);
 
     expect(engine.getSessionDetail('missing-session')).toBeNull();
+  });
+
+  it('caps getSessionDetail child arrays at limit while preserving uncapped SQL totals', () => {
+    const db = store.getRawDb();
+    const sessionId = 'sess1';
+    const fileRow = db
+      .prepare('SELECT file_id AS fileId FROM sessions WHERE id = ?')
+      .get(sessionId) as { fileId: number };
+
+    const insertEvent = db.prepare(
+      `INSERT INTO events (file_id, session_id, ordinal, timestamp, type, payload_excerpt)
+       VALUES (?, ?, ?, ?, 'message', ?)`,
+    );
+    const insertTool = db.prepare(
+      `INSERT INTO tool_calls (file_id, event_id, session_id, call_id, tool_name, started_at, ended_at, duration_ms, exit_status, is_error, is_retry)
+       VALUES (?, NULL, ?, ?, 'shell', '2026-12-28T10:00:00.000Z', '2026-12-28T10:00:01.000Z', 1000, 1, 1, 0)`,
+    );
+    const insertUsage = db.prepare(
+      `INSERT INTO usage (file_id, session_id, timestamp, model, tokens_in, tokens_cached_in, tokens_out, tokens_reasoning, cost_usd, cost_is_estimated)
+       VALUES (?, ?, '2026-12-28T10:00:00.000Z', 'gpt-5.4', 100, 0, 50, 25, 0.01, 1)`,
+    );
+    const insertArtifact = db.prepare(
+      `INSERT INTO artifacts (file_id, session_id, link_confidence, artifact_type, size)
+       VALUES (?, ?, 'high', 'txt', 10)`,
+    );
+
+    const beforeEvents = Number(
+      db.prepare('SELECT COUNT(*) FROM events WHERE session_id = ?').pluck().get(sessionId),
+    );
+    const beforeTools = Number(
+      db.prepare('SELECT COUNT(*) FROM tool_calls WHERE session_id = ?').pluck().get(sessionId),
+    );
+    const beforeUsage = Number(
+      db.prepare('SELECT COUNT(*) FROM usage WHERE session_id = ?').pluck().get(sessionId),
+    );
+
+    for (let i = 0; i < 6; i += 1) {
+      insertEvent.run(fileRow.fileId, sessionId, 1000 + i, '2026-12-28T10:00:00.000Z', `ev-${i}`);
+      insertTool.run(fileRow.fileId, sessionId, `extra-call-${i}`);
+      insertUsage.run(fileRow.fileId, sessionId);
+      insertArtifact.run(fileRow.fileId, sessionId);
+    }
+
+    const fullDetail = engine.getSessionDetail(sessionId);
+    expect(fullDetail).not.toBeNull();
+
+    const capped = engine.getSessionDetail(sessionId, { limit: 3 });
+    expect(capped).not.toBeNull();
+    expect(capped!.events).toHaveLength(3);
+    expect(capped!.toolCalls).toHaveLength(3);
+    expect(capped!.usage).toHaveLength(3);
+    expect(capped!.artifacts).toHaveLength(3);
+    expect(capped!.totals).toEqual({
+      events: beforeEvents + 6,
+      toolCalls: beforeTools + 6,
+      usage: beforeUsage + 6,
+      artifacts: 6,
+      truncated: true,
+    });
+    // Aggregate KPI totals stay uncapped.
+    expect(capped!.session.toolCallCount).toBe(fullDetail!.session.toolCallCount);
+    expect(capped!.session.errorToolCallCount).toBe(fullDetail!.session.errorToolCallCount);
+    expect(capped!.session.tokensIn).toBe(fullDetail!.session.tokensIn);
+    expect(capped!.session.tokensOut).toBe(fullDetail!.session.tokensOut);
+    expect(capped!.session.tokensReasoning).toBe(fullDetail!.session.tokensReasoning);
+    expect(capped!.session.costUsd).toBe(fullDetail!.session.costUsd);
   });
 
   it('listParseFailures returns only parse_status = failed rows (not warnings on parsed/fallback)', () => {

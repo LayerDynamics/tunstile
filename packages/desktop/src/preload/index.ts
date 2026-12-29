@@ -6,6 +6,7 @@ import {
   type ListParseFailuresFilters,
   type ListSessionsFilters,
   type QueryFilters,
+  type SessionDetailOptions,
   type ScanProgress,
   type ScanReport,
   type ScanStartOptions,
@@ -52,8 +53,8 @@ const api: TurnstileApi = {
       ipcRenderer.invoke(IPC_CHANNELS.METRICS_EVALUATION, filters),
     sessions: (filters?: ListSessionsFilters) =>
       ipcRenderer.invoke(IPC_CHANNELS.METRICS_SESSIONS, filters),
-    sessionDetail: (sessionId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.METRICS_SESSION_DETAIL, sessionId),
+    sessionDetail: (sessionId: string, options?: SessionDetailOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.METRICS_SESSION_DETAIL, sessionId, options),
     parseFailures: (filters?: ListParseFailuresFilters) =>
       ipcRenderer.invoke(IPC_CHANNELS.METRICS_PARSE_FAILURES, filters),
     workspaces: (providerId?: string) =>

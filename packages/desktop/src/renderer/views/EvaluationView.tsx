@@ -33,7 +33,7 @@ export function EvaluationView({
   onSelectSession,
 }: EvaluationViewProps) {
   const evalState = useEvaluation(filters, refreshKey);
-  const sessionsState = useSessions({ ...filters, limit: 1000, offset: 0 }, refreshKey);
+  const sessionsState = useSessions({ ...filters, limit: 500, offset: 0 }, refreshKey);
 
   if (evalState.loading && !evalState.data) {
     return (
@@ -216,7 +216,11 @@ export function EvaluationView({
             Sessions (click row for detail)
           </h2>
           <span className="text-[11px] text-slate-500 tabular-nums">
-            {sessionsState.data ? `${sessionsState.data.total} total` : 'Loading…'}
+            {sessionsState.data
+              ? sessionRows.length < sessionsState.data.total
+                ? `Showing first ${sessionRows.length} of ${sessionsState.data.total}`
+                : `${sessionsState.data.total} total`
+              : 'Loading…'}
           </span>
         </div>
         <VirtualTable
@@ -281,7 +285,7 @@ export function EvaluationView({
               align: 'right',
               render: (row) => (
                 <span className="font-mono tabular-nums">
-                  {formatCompact(row.tokensIn + row.tokensOut)}
+                  {formatCompact(row.tokensIn + row.tokensOut + row.tokensReasoning)}
                 </span>
               ),
             },

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { METRIC_NAMES } from '@turnstile/core';
 import { runCli } from '../src/cli.js';
+import { formatBytes } from '../src/format.js';
 
 const mockHideDesktop = vi.hoisted(() => ({ value: false }));
 
@@ -394,5 +395,19 @@ describe('@turnstile/cli', () => {
     expect(cap.stderr).toBe('');
     expect(cap.stdout).toContain('codex');
     expect(process.listeners('SIGTERM').filter((fn) => !beforeListeners.has(fn))).toHaveLength(0);
+  });
+
+  it('guards formatBytes against non-finite numbers and writes export --out with 0o600 mode', async () => {
+    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('0 B');
+    expect(formatBytes(Number.NEGATIVE_INFINITY)).toBe('0 B');
+
+    await runCli(['scan', FIXTURE_DIR], createCapturedIo().io);
+    const outFile = path.join(tempDir, 'secure-export.json');
+    const cap = createCapturedIo();
+    const code = await runCli(['export', '--format', 'json', '--out', outFile], cap.io);
+    expect(code).toBe(0);
+    const mode = fs.statSync(outFile).mode & 0o777;
+    expect(mode).toBe(0o600);
   });
 });

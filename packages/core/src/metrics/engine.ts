@@ -189,12 +189,25 @@ export interface SessionListItem {
   costUsd: number;
 }
 
+export interface SessionDetailTotals {
+  events: number;
+  toolCalls: number;
+  usage: number;
+  artifacts: number;
+  truncated: boolean;
+}
+
+export interface SessionDetailOptions {
+  limit?: number;
+}
+
 export interface SessionDetail {
   session: SessionListItem;
   events: EventRecord[];
   toolCalls: ToolCallRecord[];
   usage: UsageRecord[];
   artifacts: ArtifactRecord[];
+  totals: SessionDetailTotals;
 }
 
 export interface ParseFailureItem {
@@ -256,6 +269,13 @@ function clampPagination(limit?: number, offset?: number): { limit: number; offs
   const rawOffset = offset ?? 0;
   const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
   return { limit: safeLimit, offset: safeOffset };
+}
+
+function clampDetailLimit(limit?: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) {
+    return MAX_LIMIT;
+  }
+  return Math.max(1, Math.min(MAX_LIMIT, Math.trunc(limit)));
 }
 
 function normalizeFilters(filters?: QueryFilters): QueryFilters {
@@ -1197,7 +1217,8 @@ export class MetricsEngine {
     };
   }
 
-  getSessionDetail(sessionId: string): SessionDetail | null {
+  getSessionDetail(sessionId: string, options?: SessionDetailOptions): SessionDetail | null {
+    const limit = clampDetailLimit(options?.limit);
     const session = this.db
       .prepare(
         `
@@ -1254,6 +1275,26 @@ export class MetricsEngine {
       return null;
     }
 
+    const eventsTotal = Number(
+      this.db
+        .prepare('SELECT COUNT(*) FROM events WHERE session_id = ?')
+        .pluck()
+        .get(sessionId) ?? 0,
+    );
+    const toolCallsTotal = Number(session.toolCallCount);
+    const usageTotal = Number(
+      this.db
+        .prepare('SELECT COUNT(*) FROM usage WHERE session_id = ?')
+        .pluck()
+        .get(sessionId) ?? 0,
+    );
+    const artifactsTotal = Number(
+      this.db
+        .prepare('SELECT COUNT(*) FROM artifacts WHERE session_id = ?')
+        .pluck()
+        .get(sessionId) ?? 0,
+    );
+
     const events = this.db
       .prepare(
         `
@@ -1268,9 +1309,10 @@ export class MetricsEngine {
         FROM events
         WHERE session_id = ?
         ORDER BY ordinal ASC, id ASC
+        LIMIT ?
         `,
       )
-      .all(sessionId) as EventRecord[];
+      .all(sessionId, limit) as EventRecord[];
 
     const rawToolCalls = this.db
       .prepare(
@@ -1291,9 +1333,10 @@ export class MetricsEngine {
         FROM tool_calls
         WHERE session_id = ?
         ORDER BY id ASC
+        LIMIT ?
         `,
       )
-      .all(sessionId) as RawToolCallRow[];
+      .all(sessionId, limit) as RawToolCallRow[];
 
     const toolCalls: ToolCallRecord[] = rawToolCalls.map((tc) => ({
       ...tc,
@@ -1319,9 +1362,10 @@ export class MetricsEngine {
         FROM usage
         WHERE session_id = ?
         ORDER BY COALESCE(timestamp, '') ASC, id ASC
+        LIMIT ?
         `,
       )
-      .all(sessionId) as RawUsageRow[];
+      .all(sessionId, limit) as RawUsageRow[];
 
     const usage: UsageRecord[] = rawUsage.map((u) => ({
       ...u,
@@ -1341,9 +1385,16 @@ export class MetricsEngine {
         FROM artifacts
         WHERE session_id = ?
         ORDER BY id ASC
+        LIMIT ?
         `,
       )
-      .all(sessionId) as ArtifactRecord[];
+      .all(sessionId, limit) as ArtifactRecord[];
+
+    const truncated =
+      eventsTotal > events.length ||
+      toolCallsTotal > toolCalls.length ||
+      usageTotal > usage.length ||
+      artifactsTotal > artifacts.length;
 
     return {
       session: {
@@ -1361,6 +1412,13 @@ export class MetricsEngine {
       toolCalls,
       usage,
       artifacts,
+      totals: {
+        events: eventsTotal,
+        toolCalls: toolCallsTotal,
+        usage: usageTotal,
+        artifacts: artifactsTotal,
+        truncated,
+      },
     };
   }
 

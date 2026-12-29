@@ -37,7 +37,9 @@ export function VirtualTable<T>({
   const safeViewportHeight = Math.max(safeRowHeight, viewportHeight);
   const totalHeight = rows.length * safeRowHeight;
   const visibleCount = Math.ceil(safeViewportHeight / safeRowHeight);
-  const firstVisible = Math.floor(scrollTop / safeRowHeight);
+  const maxScrollTop = Math.max(0, totalHeight - safeViewportHeight);
+  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+  const firstVisible = Math.floor(effectiveScrollTop / safeRowHeight);
   const startIdx = Math.max(0, firstVisible - overscan);
   const endIdx = Math.min(rows.length, firstVisible + visibleCount + overscan);
   const offsetY = startIdx * safeRowHeight;

@@ -28,7 +28,10 @@ export interface StatusViewData {
  * Formats a byte count into a compact human-readable string.
  */
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 1024) {
+  if (!Number.isFinite(bytes)) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
     return `${Math.max(0, Math.round(bytes))} B`;
   }
   const units = ['KB', 'MB', 'GB', 'TB'];

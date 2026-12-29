@@ -197,6 +197,13 @@ const sampleSessionDetail: SessionDetail = {
     },
   ],
   artifacts: [],
+  totals: {
+    events: 1,
+    toolCalls: 1,
+    usage: 1,
+    artifacts: 0,
+    truncated: false,
+  },
 };
 
 function createMockApi(): TurnstileApi {
@@ -414,6 +421,7 @@ describe('RootsView', () => {
     );
 
     expect(await screen.findByText('/Users/dev/.codex')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^remove$/i })).toBeDisabled();
     expect(screen.getByText('sessions/bad.jsonl')).toBeInTheDocument();
     expect(screen.getByText(/sessions\/a\.jsonl/)).toBeInTheDocument();
 
@@ -526,5 +534,77 @@ describe('Task 8 review regression tests', () => {
       );
     });
     expect(untilInput).toHaveValue('2026-12-28');
+  });
+
+  it('clamps VirtualTable scrollTop when rows shrink so viewport stays populated', () => {
+    const manyRows = Array.from({ length: 100 }, (_, i) => ({ id: i, name: `Item ${i}` }));
+    const fewRows = Array.from({ length: 3 }, (_, i) => ({ id: i, name: `Small ${i}` }));
+
+    const { container, rerender } = render(
+      <VirtualTable
+        rows={manyRows}
+        getRowKey={(r) => r.id}
+        rowHeight={40}
+        viewportHeight={200}
+        overscan={2}
+        columns={[{ key: 'name', header: 'Name', render: (r) => r.name }]}
+      />,
+    );
+
+    const scroller = container.querySelector('[data-virtual-scroller="true"]');
+    expect(scroller).not.toBeNull();
+    fireEvent.scroll(scroller!, { target: { scrollTop: 3000 } });
+
+    rerender(
+      <VirtualTable
+        rows={fewRows}
+        getRowKey={(r) => r.id}
+        rowHeight={40}
+        viewportHeight={200}
+        overscan={2}
+        columns={[{ key: 'name', header: 'Name', render: (r) => r.name }]}
+      />,
+    );
+
+    expect(screen.getByText('Small 0')).toBeInTheDocument();
+    expect(screen.getByText('Small 2')).toBeInTheDocument();
+  });
+
+  it('shows truncation notice in EvaluationView and includes reasoning tokens', async () => {
+    mockApi.metrics.sessions = vi.fn().mockResolvedValue({
+      rows: [sampleSession], // 5000 + 2000 + 300 = 7300 -> "7.3k"
+      total: 650,
+    });
+
+    render(
+      <EvaluationView
+        filters={{}}
+        refreshKey={0}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('Showing first 1 of 650')).toBeInTheDocument();
+    expect(screen.getByText('7.3k')).toBeInTheDocument();
+  });
+
+  it('shows truncation notice in SessionDetailView when detail.totals.truncated is true', async () => {
+    mockApi.metrics.sessionDetail = vi.fn().mockResolvedValue({
+      ...sampleSessionDetail,
+      totals: {
+        events: 1200,
+        toolCalls: 600,
+        usage: 1,
+        artifacts: 0,
+        truncated: true,
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /evaluation/i }));
+    fireEvent.click(await screen.findByText('sess-alpha-001'));
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/1 of 1200 events/i);
+    expect(screen.getByText(/Showing first 1 of 600/)).toBeInTheDocument();
   });
 });

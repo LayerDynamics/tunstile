@@ -11,7 +11,8 @@ const SENSITIVE_BASENAME_PATTERNS: readonly RegExp[] = [
 ];
 
 const PEM_KEY_REGEX =
-  /-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g;
+  /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/g;
+const PEM_KEY_UNCLOSED_REGEX = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*$/g;
 const ANTHROPIC_KEY_REGEX = /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g;
 const OPENAI_KEY_REGEX = /\bsk-(?:proj-|svcacct-|live-)?[A-Za-z0-9_-]{20,}\b/g;
 const GITHUB_TOKEN_REGEX =
@@ -24,6 +25,7 @@ const GENERIC_SECRET_REGEX =
 
 const SIMPLE_REDACTION_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [PEM_KEY_REGEX, '[REDACTED:PEM_KEY]'],
+  [PEM_KEY_UNCLOSED_REGEX, '[REDACTED:PEM_KEY]'],
   [ANTHROPIC_KEY_REGEX, '[REDACTED:ANTHROPIC_KEY]'],
   [OPENAI_KEY_REGEX, '[REDACTED:OPENAI_KEY]'],
   [GITHUB_TOKEN_REGEX, '[REDACTED:GITHUB_TOKEN]'],
