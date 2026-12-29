@@ -553,6 +553,21 @@ export class IndexStore {
     this.stmtMarkSeenPath!.run(relPath);
   }
 
+  markSeenPathsBatch(relPaths: readonly string[]): void {
+    if (relPaths.length === 0) {
+      return;
+    }
+    if (this.stmtMarkSeenPath === null) {
+      this.initSeenPathsTempTable();
+    }
+    const stmt = this.stmtMarkSeenPath!;
+    this.db.transaction(() => {
+      for (let i = 0; i < relPaths.length; i += 1) {
+        stmt.run(relPaths[i]!);
+      }
+    })();
+  }
+
   deleteUnseenFilesExcludingPrefixes(
     rootId: number,
     unreadablePrefixes: readonly string[],

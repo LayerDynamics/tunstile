@@ -3,7 +3,7 @@
 **Spec:** [SPEC-1-turnstile.md](../specs/SPEC-1-turnstile.md)
 **Plan:** [PLAN-1-turnstile-v1.md](./PLAN-1-turnstile-v1.md)
 **Branch:** `feat/turnstile-v1`
-**Last Updated:** 2026-12-29 (Final whole-branch review & fix wave `0ed627f` approved)
+**Last Updated:** 2026-12-29 (Comprehensive adversarial audit & Waves 1–6 fixes)
 
 ---
 
@@ -24,15 +24,15 @@
 
 ---
 
-## NFR Benchmark Results (Task 9)
+## NFR Benchmark Results (Wave 6, post-adversarial audit)
 
 | Metric | Target (SPEC §2.2 / FR-23) | Actual | Status |
 |--------|---------------------------|--------|--------|
-| Initial scan throughput (200 MB mixed) | `>= 50 MB/s` | `81.44 MiB/s` (`209,715,202` bytes) | Pass |
-| Peak RSS on 1.5 GB single rollout JSONL | `< 1024 MB` | `302.42 MiB` (`1,610,612,721` bytes) | Pass |
-| No-change incremental rescan (100k files) | `< 2000 ms` | `1566.23 ms` (`100,000` skipped) | Pass |
-| Dashboard query latency (p95, uncached) | `< 300 ms` | `5.14 ms` (worst metric `5.33 ms`) | Pass |
-| Malformed-input fuzz test (200 files) | 0 throws, 0 source writes | 0 throws, SHA-256 intact (`217 ms`) | Pass |
+| Initial scan throughput (200 MiB mixed) | `>= 50 MB/s` | `56.74 MiB/s` (`209,715,202` bytes in `3525.00 ms`) | Pass |
+| Peak RSS on 1.50 GiB single rollout JSONL | `< 1024 MiB` | `307.94 MiB` (`1,610,612,736` bytes in `5207.39 ms`) | Pass |
+| No-change incremental rescan (100k files) | `< 2000 ms` | `1802.53 ms` (`100,000` skipped; initial `38882.50 ms`) | Pass |
+| Dashboard query latency (p95, uncached) | `< 300 ms` | `5.74 ms` (500 runs, max `6.59 ms`, worst metric `error_and_retry_rates` `6.05 ms`, filtered `0.32 ms`, `getSessionDetail` `0.19 ms`) | Pass |
+| Malformed-input fuzz test (200 files) | 0 throws, 0 source writes | 0 throws, SHA-256 intact (`428 ms`) | Pass |
 
 ---
 
@@ -49,3 +49,4 @@
 | 2026-12-29 | Final review fix wave (`0ed627f`) | Fixed 4 Must-Fix items + 8 deferred minors (bounded `getSessionDetail`, serialized worker scans, `ROOTS_REMOVE` race, truncated PEM redaction) | Verified by scoped re-review (12/12 addressed, 0 new breakage) |
 | 2026-12-29 | Complete test coverage & code-derived docs | Fixed Vitest `release/**` exclusion, added `main-security-ipc.test.ts` + `preload.test.ts` + 3 core test checks (`165/165` passing), wrote `docs/{ARCHITECTURE,DATA-MODEL,ADAPTERS,IPC-AND-CLI}.md` verified against source | `pnpm -r typecheck && pnpm -r test && pnpm -r build` exit `0` |
 | 2026-12-29 | Full review fix pass (all Critical, Important & Minor) | Fixed JSON/escaped-JSON secret redaction, cross-file `sessions.id` `#f<fileId>` scoping, watcher pause/resume around scans + generation guard, `incompleteCount` for dangling tool calls, `0o600` overwrite enforcement, `createDefaultRegistry()`, `realpathSync`, `adapterVersion` fast-path, `maxDepth: 5`, `limit: 500`, NDJSON `scan --watch --json`, `setPermissionRequestHandler`, dev HMR WS, `unpricedUsageCount`, UI polish & docs sync | `171/171` tests passing (core 128, cli 12, desktop 31) |
+| 2026-12-29 | Comprehensive adversarial audit & Waves 1–6 (`bcbccf9`, `a4f0f02`, `87c6444`, `05d3da4`, `60870d4`, Wave 6) | Fixed all findings across 3 parallel Pro adversarial audits: linear PEM/PGP scanner + expanded redaction + fast-path regex guards; symlink/regular-file guards (`O_NONBLOCK`, `O_NOFOLLOW`, `lstatSync`); `events.raw_session_id` + 12 indexes + `busy_timeout` order + `wal_checkpoint(TRUNCATE)`; chunk-1 `#f<fileId>` remap + batched `TEMP TABLE scan_seen_paths` (`2000`-row batches); hardened `CodexAdapter`/`MetricsEngine`/`exporter`/`CLI` (readonly zero-create, atomic `0o600` exports, `--view`); Electron `security.ts` + `lifecycleQueue` + `SIGKILL` escalation + `npmRebuild: false` + `*.map` exclusion + `@turnstile/core/metrics/names`; React UI/SVG charts/`VirtualTable` hardening; restored 4/4 NFR benchmark passes and synced all docs | `269/269` tests passing (core 198, cli 16, desktop 55); 4/4 benchmarks pass |

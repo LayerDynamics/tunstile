@@ -46,6 +46,10 @@ const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10
 
 const SECRET_KEYWORD_SOURCE =
   '(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|secret(?:[_-]?key)?|private[_-]?key|access[_-]?key|aws_secret_access_key|auth[_-]?header|token|password|passwd)';
+const SECRET_KEYWORD_FAST_RE =
+  /(?:api[_-]?key|secret|private[_-]?key|access[_-]?key|auth[_-]?header|token|password|passwd)/i;
+const AUTHORIZATION_FAST_RE = /authorization/i;
+const COOKIE_FAST_RE = /cookie/i;
 
 const TOML_TRIPLE_SECRET_REGEX = new RegExp(
   `(\\b${SECRET_KEYWORD_SOURCE}\\s*=\\s*)("""|''')([\\s\\S]*?)\\2`,
@@ -161,38 +165,48 @@ export function redactSecrets(
   let text = pem.text;
   let redactedCount = pem.count;
 
-  text = text.replace(
-    URL_CREDENTIAL_REGEX,
-    (_match, prefix: string, _password: string, at: string) => {
+  const hasColon = text.includes(':');
+  const hasEquals = text.includes('=');
+  const hasColonOrEquals = hasColon || hasEquals;
+
+  if (hasColon && text.includes('://') && text.includes('@')) {
+    text = text.replace(
+      URL_CREDENTIAL_REGEX,
+      (_match, prefix: string, _password: string, at: string) => {
+        redactedCount += 1;
+        return `${prefix}[REDACTED:URL_PASSWORD]${at}`;
+      },
+    );
+  }
+
+  if (hasColon && AUTHORIZATION_FAST_RE.test(text)) {
+    text = text.replace(AUTH_BEARER_REGEX, (_match, prefix: string) => {
       redactedCount += 1;
-      return `${prefix}[REDACTED:URL_PASSWORD]${at}`;
-    },
-  );
+      return `${prefix}Bearer [REDACTED:TOKEN]`;
+    });
 
-  text = text.replace(AUTH_BEARER_REGEX, (_match, prefix: string) => {
-    redactedCount += 1;
-    return `${prefix}Bearer [REDACTED:TOKEN]`;
-  });
+    text = text.replace(AUTH_BASIC_OR_TOKEN_REGEX, (_match, prefix: string, scheme: string) => {
+      redactedCount += 1;
+      return `${prefix}${scheme} [REDACTED:TOKEN]`;
+    });
 
-  text = text.replace(AUTH_BASIC_OR_TOKEN_REGEX, (_match, prefix: string, scheme: string) => {
-    redactedCount += 1;
-    return `${prefix}${scheme} [REDACTED:TOKEN]`;
-  });
+    text = text.replace(AUTH_DIGEST_QUOTED_REGEX, (_match, prefix: string, scheme: string) => {
+      redactedCount += 1;
+      return `${prefix}${scheme} [REDACTED:TOKEN]`;
+    });
 
-  text = text.replace(AUTH_DIGEST_QUOTED_REGEX, (_match, prefix: string, scheme: string) => {
-    redactedCount += 1;
-    return `${prefix}${scheme} [REDACTED:TOKEN]`;
-  });
+    text = text.replace(AUTH_DIGEST_RAW_REGEX, (_match, prefix: string, scheme: string) => {
+      redactedCount += 1;
+      return `${prefix}${scheme} [REDACTED:TOKEN]`;
+    });
+  }
 
-  text = text.replace(AUTH_DIGEST_RAW_REGEX, (_match, prefix: string, scheme: string) => {
-    redactedCount += 1;
-    return `${prefix}${scheme} [REDACTED:TOKEN]`;
-  });
-
-  text = text.replace(COOKIE_HEADER_REGEX, (_match, prefix: string) => {
-    redactedCount += 1;
-    return `${prefix}[REDACTED:COOKIE]`;
-  });
+  if (hasColon && COOKIE_FAST_RE.test(text)) {
+    text = text.replace(COOKIE_HEADER_REGEX, (_match, prefix: string) => {
+      redactedCount += 1;
+      return `${prefix}[REDACTED:COOKIE]`;
+    });
+  }
 
   for (const [pattern, replacement] of SIMPLE_REDACTION_RULES) {
     text = text.replace(pattern, () => {
@@ -201,38 +215,55 @@ export function redactSecrets(
     });
   }
 
-  text = text.replace(
-    TOML_TRIPLE_SECRET_REGEX,
-    (_match, prefix: string, quote: string) => {
+  const hasSecretKeyword = hasColonOrEquals && SECRET_KEYWORD_FAST_RE.test(text);
+
+  if (hasSecretKeyword && hasEquals && (text.includes('"""') || text.includes("'''"))) {
+    text = text.replace(
+      TOML_TRIPLE_SECRET_REGEX,
+      (_match, prefix: string, quote: string) => {
+        redactedCount += 1;
+        return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
+      },
+    );
+  }
+
+  if (
+    hasSecretKeyword &&
+    hasColon &&
+    text.includes('\n') &&
+    (text.includes('|') || text.includes('>'))
+  ) {
+    text = text.replace(YAML_BLOCK_SECRET_REGEX, (_match, prefix: string, body: string) => {
       redactedCount += 1;
-      return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
-    },
-  );
+      const indentMatch = /^[ \t]*/.exec(body);
+      const indent = indentMatch ? indentMatch[0] : '  ';
+      return `${prefix}${indent}[REDACTED:SECRET]`;
+    });
+  }
 
-  text = text.replace(YAML_BLOCK_SECRET_REGEX, (_match, prefix: string, body: string) => {
-    redactedCount += 1;
-    const indentMatch = /^[ \t]*/.exec(body);
-    const indent = indentMatch ? indentMatch[0] : '  ';
-    return `${prefix}${indent}[REDACTED:SECRET]`;
-  });
-
-  text = text.replace(QUERY_SECRET_REGEX, (_match, prefix: string) => {
-    redactedCount += 1;
-    return `${prefix}[REDACTED:SECRET]`;
-  });
-
-  text = text.replace(
-    GENERIC_SECRET_QUOTED_REGEX,
-    (_match, prefix: string, quote: string, _secret: string, endQuote: string) => {
+  if (hasEquals && (text.includes('?') || text.includes('&'))) {
+    text = text.replace(QUERY_SECRET_REGEX, (_match, prefix: string) => {
       redactedCount += 1;
-      return `${prefix}${quote}[REDACTED:SECRET]${endQuote}`;
-    },
-  );
+      return `${prefix}[REDACTED:SECRET]`;
+    });
+  }
 
-  text = text.replace(GENERIC_SECRET_UNQUOTED_REGEX, (_match, prefix: string) => {
-    redactedCount += 1;
-    return `${prefix}[REDACTED:SECRET]`;
-  });
+  if (hasSecretKeyword && (text.includes('"') || text.includes("'"))) {
+    text = text.replace(
+      GENERIC_SECRET_QUOTED_REGEX,
+      (_match, prefix: string, quote: string, _secret: string, endQuote: string) => {
+        redactedCount += 1;
+        return `${prefix}${quote}[REDACTED:SECRET]${endQuote}`;
+      },
+    );
+  }
+
+  if (hasSecretKeyword) {
+    text = text.replace(GENERIC_SECRET_UNQUOTED_REGEX, (_match, prefix: string) => {
+      redactedCount += 1;
+      return `${prefix}[REDACTED:SECRET]`;
+    });
+  }
 
   if (maxExcerptLen <= 0) {
     return { text: '', redactedCount };

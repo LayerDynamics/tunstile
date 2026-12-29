@@ -13,6 +13,7 @@ export interface AdapterFileInput {
   relPath: string;
   size: number;
   mtimeMs: number;
+  signal?: AbortSignal;
 }
 
 export interface ProviderAdapter {
@@ -30,9 +31,19 @@ export interface ProviderAdapter {
 ## `AdapterRegistry` (`registry.ts`)
 
 - Holds registered provider adapters plus a fallback `GenericAdapter` (default).
-- `register(adapter)` inserts or replaces an adapter by `id`.
-- `detectProvider(rootPath)` iterates registered adapters in registration order, returning the first whose `detect(rootPath)` resolves `true`, or `fallback` otherwise.
-- During a scan, `ScanOrchestrator` invokes `provider.canParse(relPath) ? provider : registry.getFallback()`, so unrecognized files inside a recognized provider folder are still inventoried and counted against adapter coverage %.
+- `register(adapter)` throws if `adapter.id === fallback.id` (`'generic'` is reserved); otherwise inserts or replaces by `id`.
+- `detectProvider(rootPath)` iterates registered adapters in registration order, catching and isolating any throwing `detect(rootPath)` so subsequent adapters can still match, and returns `fallback` if none match.
+- `createDefaultRegistry()` registers `CodexAdapter` with the default `GenericAdapter` fallback.
+
+## JSONL Streamer (`jsonl-stream.ts`)
+
+- Opens files via `openRegularFileReadStream` (`O_RDONLY | O_NONBLOCK` + `fstat().isFile()`), forwarding `AbortSignal`.
+- Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) on line 1.
+- Exports `trimIncompleteUtf8Tail(buf)` to remove incomplete trailing multi-byte UTF-8 sequences before decoding.
+- Sets `isEof: true` on lines emitted at EOF without a trailing `0x0A`.
+- Unparseable EOF lines emit `'truncated_json'`; valid non-object JSON (even at EOF) and invalid mid-file lines emit `'invalid_json'`.
+- Oversized lines (`> 4 MiB`) retain only `1024` bytes as `rawExcerpt` and emit `'line_exceeds_max_bytes'`.
+- `JsonlLineResult.rawExcerpt` is unredacted; callers must pass it through `redactSecrets` before persisting.
 
 ## `GenericAdapter` Fallback (`generic.ts`)
 
@@ -41,48 +52,50 @@ export interface ProviderAdapter {
 - `classify(relPath)` checks in order:
   1. `logs`: `/\.log$/i` or path segment `log` / `logs`
   2. `sessions`: `/\.(jsonl|ndjson)$/i` or path segment `sessions` / `transcripts` / `history`
-  3. `config`: `/\.(toml|yaml|yml|ini|conf)$/i` or basename `config.json` / `settings.json` / `auth.json`
+  3. `config`: `/\.(toml|yaml|yml|ini|conf)$/i` or basename `config.json`, `settings.json`, `auth.json`, `.env`, `credentials.json`
   4. `workspaces`: path segment `workspaces` / `projects`
   5. `artifacts`: `/\.(md|txt|patch|diff|png|jpg|jpeg|webp|svg|pdf|csv|html|zip)$/i` or path segment `artifacts` / `skills` / `prompts`
   6. `other`: everything else
-- `parse(file)` never reads file bodies; for `artifacts` it yields a single unlinked `ArtifactRecord` (`linkConfidence: 'unlinked'`, `artifactType: ext || 'binary'`, `size: file.size`).
+- `parse(file)` never reads file bodies; for `artifacts` it yields a single unlinked `ArtifactRecord` (`linkConfidence: 'unlinked'`, `artifactType`: extension without dot, or leading-dot stripped basename for dotfiles, or `'binary'`, `size: file.size`).
 
 ## `CodexAdapter` (`codex.ts`)
 
 - `id = 'codex'`, `folderSignature = '.codex'`, `schemaVersion = '1.0.0'`.
-- `detect(rootPath)` returns `true` when `path.basename(rootPath) === '.codex'` OR any of `config.toml`, `history.jsonl`, or `sessions/` exists at `rootPath`.
+- `detect(rootPath)` returns `true` when `path.basename(rootPath) === '.codex'`, OR `history.jsonl`/`sessions/` exists, OR `config.toml` exists and matches Codex config indicators (`model`, `approval_policy`, `sandbox_mode`, `mcp_servers`, `notify`, `model_reasoning_effort`, or `[mcp_servers]`/`[projects]`/`[profiles]`/`[notice]`/`[features]`). Filesystem checks isolate `EACCES`/`ENOENT`/`EPERM`/`ELOOP`/`ENOTDIR`/`ENAMETOOLONG`/`EIO`/`ESTALE`.
 
 ### File Routing & Classification
 
 | Pattern | Route | Category | Behavior |
 |---------|-------|----------|----------|
-| `sessions/**/rollout-*.jsonl`, `archived_sessions/**/*.jsonl` | `rollout` | `sessions` | Full streaming parse via `streamJsonlLines` (`BATCH_SIZE = 500`, `MAX_WARNINGS = 100`). |
-| `history.jsonl` | `history` | `sessions` | Streams `prompt_history` events with redacted excerpts. |
-| `config.toml` | `config_toml` | `config` | Streams first `4096` bytes, redacts to `512` chars. |
-| `auth.json` | `auth_json` | `config` | Metadata only; **never opens or reads body** (`fileExcerpt: '[REDACTED:AUTH_FILE]'`). |
-| `log/**`, `*.log` | `log` | `logs` | Streams first `4096` bytes, redacts to `512` chars. |
+| `(?:^\|/)auth\.json$` | `auth_json` | `config` | Metadata only (matches nested `auth.json` too); **never opens or reads body** (`fileExcerpt: '[REDACTED:AUTH_FILE]'`). |
+| `sessions/**/rollout-*.jsonl`, `archived_sessions/**/*.jsonl` | `rollout` | `sessions` | Full streaming parse via `streamJsonlLines` (`BATCH_SIZE = 500`, `MAX_WARNINGS = 100`). Empty 0-line files emit no session bundle. |
+| `history.jsonl` | `history` | `sessions` | Streams `prompt_history` events with `rawSessionId` preserved and redacted excerpts. |
+| `config.toml` | `config_toml` | `config` | Streams first `4096 + 256` bytes via `readBoundedExcerpt`, trims UTF-8 tail & partial word, redacts to `512` chars. |
+| `log/**`, `*.log` | `log` | `logs` | Streams first `4096 + 256` bytes via `readBoundedExcerpt`, redacts to `512` chars. |
 | `skills/**`, `prompts/**` | `artifact` | `artifacts` | Emits unlinked `ArtifactRecord` without reading body. |
-| `models_cache.json`, `version.json`, `*.json` | `json_config` | `config` | If `isSensitiveFilename` → metadata only (`'[REDACTED:SENSITIVE_FILE]'`); else first `4096` bytes redacted. |
-| Anything else (e.g. `unknown.bin`) | `unhandled` | `GenericAdapter.classify` | `canParse = false` → routed to `GenericAdapter` (`parse_status = 'fallback'`). |
+| `^[^/]+\.json$` (root-only) | `json_config` | `config` | If `isSensitiveFilename` → metadata only (`'[REDACTED:SENSITIVE_FILE]'`); else bounded excerpt redacted. |
+| Anything else (e.g. `unknown.bin`, nested `.json`) | `unhandled` | `GenericAdapter.classify` | `canParse = false` → routed to `GenericAdapter` (`parse_status = 'fallback'`). |
 
 ### Rollout Parsing Details
 
-- **Session ID:** Taken from `session_meta.payload.id` if received before any record is buffered (`sessionIdLocked = false`); otherwise derived from `rollout-<timestamp>-<id>.jsonl` or `sha256(relPath).slice(0, 16)`. Late mismatched `session_meta.payload.id` values keep the locked ID and emit a redacted warning.
-- **Workspace ID:** Derived from `session_meta.payload.cwd` or `turn_context.payload.cwd` via `sha256('codex:' + normalizedCwd).slice(0, 16)`.
-- **Timestamps:** `parseTimestamp` parses ISO strings or positive epoch numbers (seconds `< 1e12` converted to ms), guarding `Number.isFinite(ms) && Math.abs(ms) <= 8.64e15`.
-- **Tool call pairing & retries:** Tracks pending calls in memory by `call_id` (`function_call` / `custom_tool_call` paired with `function_call_output` / `custom_tool_call_output`). Computes `durationMs = max(0, end - start)` and parses `exit_status` from `payload.exit_code` or `/Exit code:\s*(-?\d+)/i`. Marks `isRetry = true` when the previous recorded tool call had `isError = true` and the same `toolName`. Unmatched calls flush at EOF with `endedAt: null`, `durationMs: null`, `exitStatus: null`.
+- **Session ID & field bounds:** Taken from `session_meta.payload.id` if received before any record is buffered (`sessionIdLocked = false`); otherwise derived from `rollout-<timestamp>-<id>.jsonl` or `sha256(relPath).slice(0, 16)`. Late mismatched `session_meta.payload.id` values keep the locked ID and emit a redacted warning. Strings are capped (`256` chars for fields, `4096` for `cwd`), and emitted workspaces per file are capped at `MAX_WORKSPACES = 10_000`.
+- **Workspace ID:** Derived from `session_meta.payload.cwd` or `turn_context.payload.cwd` via `sha256('codex:' + normalizeCwd(cwd)).slice(0, 16)` (preserves drive root `C:/`).
+- **Timestamps & integers:** `parseTimestamp` strictly validates calendar dates/times in ISO-8601 strings and accepts positive epoch numbers (`< 1e12` treated as seconds) in UTC years `2000..2100`. `asNonNegativeInt` clamps to `Number.MAX_SAFE_INTEGER`.
+- **Payload redaction:** `redactPayloadExcerpt` pre-bounds non-PEM payloads to `PAYLOAD_REDACT_WINDOW = 16_384` chars (UTF-16 surrogate-safe) before `redactSecrets(..., 512)`.
+- **Tool call pairing & retries:** Tracks pending calls in memory by `call_id` (`function_call` / `custom_tool_call` paired with `function_call_output` / `custom_tool_call_output`, flushing existing call on duplicate `call_id`). `parseExitStatus` checks `payload.exit_code`, `payload.metadata.exit_code`, JSON-object string `output.metadata.exit_code`, and anchored `/^\s*Exit code:\s*(-?\d+)\b/i` (explicit `exit_code: 0` takes precedence). `lastFailureByTool` marks `isRetry = true` when the previous completed output for the same `toolName` failed and timestamps are monotonic or absent.
 - **Outcome state machine (evaluated at EOF):**
   1. `failed`: `errorCount >= 1 && unresolvedError`
-  2. `completed`: (`sawTaskComplete` OR last `response_item` is assistant `message`) AND `unmatchedCount === 0` AND `!sawTruncatedFinalLine`
-  3. `abandoned`: (`sawUserMessage || sawToolCall`) AND (`unmatchedCount > 0 || sawTruncatedFinalLine || !sawTaskComplete`)
-  4. `unknown`: otherwise
-  - `sawTaskComplete` resets on a new user `message`, `function_call`/`custom_tool_call`, or `event_msg` `task_started` so multi-turn rollouts ending incomplete evaluate to `'abandoned'`.
-- **Token usage:** Reads `event_msg` `payload.type === 'token_count'` (`last_token_usage` preferred, or delta of `total_token_usage`). See [DATA-MODEL.md](./DATA-MODEL.md) for the pricing table.
+  2. `abandoned`: `sawTurnAborted`
+  3. `completed`: (`sawTaskComplete` OR last `response_item` is assistant `message`) AND `unmatchedCount === 0` AND `!sawTruncatedFinalLine`
+  4. `abandoned`: (`sawUserMessage || sawToolCall`) AND (`unmatchedCount > 0 || sawTruncatedFinalLine || !sawTaskComplete`)
+  5. `unknown`: otherwise
+  - `sawTaskComplete` resets on `task_started`, new user `message`, or tool calls; `task_complete` clears `sawTurnAborted` and `unresolvedError`.
+- **Token usage:** Handles `last_token_usage`, `total_token_usage`, and mixed payloads safely (ignoring duplicate `total_token_usage` snapshots and preferring positive monotonic deltas when `total >= prevTotal`). See [DATA-MODEL.md](./DATA-MODEL.md) for the pricing table and suffix-only fallback.
 
 ## Adding a New Provider Adapter
 
 1. Create `packages/core/src/adapters/<provider>.ts` implementing `ProviderAdapter`.
-2. Never call `fs.readFile` on data files — stream large files in chunks, cap excerpt reads, skip `isSensitiveFilename()` files, and pass every excerpt/warning through `redactSecrets(..., 512)`.
+2. Stream large files with `openRegularFileReadStream`, honor `file.signal`, cap excerpt reads, skip `isSensitiveFilename()` files, and pass every excerpt/warning through `redactSecrets(..., 512)`.
 3. Flush `ExtractedFileBundle` batches periodically (`<= 500` records) and emit the finalized `SessionRecord` on EOF.
-4. Register the adapter in `createDefaultRegistry()` (`packages/core/src/adapters/registry.ts`), which is shared by `@turnstile/cli`, `@turnstile/desktop` main IPC, and `scan-worker.ts`.
+4. Register the adapter in `createDefaultRegistry()` (`packages/core/src/adapters/registry.ts`).
 5. Add a sanitized fixture under `fixtures/<provider>-sample/` and unit + golden-metric tests covering `detect`, `classify`, `canParse`, `parse`, secret redaction, and fallback coverage.

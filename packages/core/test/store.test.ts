@@ -878,4 +878,35 @@ describe('db/IndexStore', () => {
       expect(walBytes.includes(Buffer.from(sentinel))).toBe(false);
     }
   });
+
+  it('batches seen-path inserts with markSeenPathsBatch and prunes unseen files', () => {
+    const store = openStore();
+    store.upsertProvider(CODEX_PROVIDER);
+    const root = store.addRoot('/tmp/batch-seen-root', 'codex');
+
+    for (const relPath of ['a.log', 'b.log', 'c.log', 'unreadable/d.log']) {
+      store.upsertFileMeta({
+        rootId: root.id,
+        relPath,
+        absPath: `/tmp/batch-seen-root/${relPath}`,
+        category: 'logs',
+        size: 10,
+        mtimeMs: 1,
+        hash: `h-${relPath}`,
+        parseStatus: 'parsed',
+        parseError: null,
+        adapterId: 'codex',
+        adapterVersion: '1.0.0',
+        excerpt: null,
+        updatedAt: '2026-12-29T10:00:00.000Z',
+      });
+    }
+
+    store.initSeenPathsTempTable();
+    store.markSeenPathsBatch([]);
+    store.markSeenPathsBatch(['a.log', 'b.log', 'a.log', 'b.log']);
+    const pruned = store.deleteUnseenFilesExcludingPrefixes(root.id, ['unreadable']);
+    expect(pruned).toBe(1); // deletes c.log, keeps a.log, b.log, unreadable/d.log
+    expect(store.listFilePathsForRoot(root.id)).toEqual(['a.log', 'b.log', 'unreadable/d.log']);
+  });
 });

@@ -10,10 +10,10 @@ files:
   - '!**/*.map'
   - '!**/better-sqlite3/deps/**'
   - '!**/better-sqlite3/src/**'
-  - '!**/better-sqlite3/prebuilds/win32-*/**'
-  - '!**/better-sqlite3/prebuilds/linux-*/**'
-  - '!**/better-sqlite3/prebuilds/linuxmusl-*/**'
-  - '!**/better-sqlite3/prebuilds/darwin-x64/**'
+  - '!**/better-sqlite3/prebuilds/win32-*.node'
+  - '!**/better-sqlite3/prebuilds/linux-*.node'
+  - '!**/better-sqlite3/prebuilds/linuxmusl-*.node'
+  - '!**/better-sqlite3/prebuilds/darwin-x64.node'
 asarUnpack:
   - '**/better-sqlite3/**'
 npmRebuild: false

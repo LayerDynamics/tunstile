@@ -464,6 +464,21 @@ export class ScanOrchestrator {
     let lastProgressEmitMs = 0;
 
     this.store.initSeenPathsTempTable();
+    const SEEN_PATHS_BATCH_SIZE = 2000;
+    const seenPathsBuffer: string[] = [];
+    const recordSeenPath = (relPath: string): void => {
+      seenPathsBuffer.push(relPath);
+      if (seenPathsBuffer.length >= SEEN_PATHS_BATCH_SIZE) {
+        this.store.markSeenPathsBatch(seenPathsBuffer);
+        seenPathsBuffer.length = 0;
+      }
+    };
+    const flushSeenPaths = (): void => {
+      if (seenPathsBuffer.length > 0) {
+        this.store.markSeenPathsBatch(seenPathsBuffer);
+        seenPathsBuffer.length = 0;
+      }
+    };
     const unreadablePrefixes: string[] = [];
     const deferredFiles: Array<{
       entry: { absPath: string; relPath: string; size: number; mtimeMs: number };
@@ -534,7 +549,7 @@ export class ScanOrchestrator {
             continue;
           }
           filesSeen += 1;
-          this.store.markSeenPath(entry.relPath);
+          recordSeenPath(entry.relPath);
           this.upsertFailedFile(
             root.id,
             provider,
@@ -552,7 +567,7 @@ export class ScanOrchestrator {
         }
 
         filesSeen += 1;
-        this.store.markSeenPath(entry.relPath);
+        recordSeenPath(entry.relPath);
 
         const prev = this.store.getFileFingerprint(root.id, entry.relPath);
         const expectedAdapter = provider.canParse(entry.relPath)
@@ -671,6 +686,7 @@ export class ScanOrchestrator {
       signal?.throwIfAborted();
 
       if (!rootUnreadable) {
+        flushSeenPaths();
         filesDeleted = this.store.deleteUnseenFilesExcludingPrefixes(root.id, unreadablePrefixes);
         if (filesDeleted > 0) {
           mutated = true;
