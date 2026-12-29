@@ -1,0 +1,44 @@
+import { GenericAdapter } from './generic.js';
+import type { ProviderAdapter } from './types.js';
+
+export class AdapterRegistry {
+  private readonly adapters: ProviderAdapter[] = [];
+  private readonly fallback: GenericAdapter;
+
+  constructor(fallback?: GenericAdapter) {
+    this.fallback = fallback ?? new GenericAdapter();
+  }
+
+  register(adapter: ProviderAdapter): void {
+    const existingIdx = this.adapters.findIndex((a) => a.id === adapter.id);
+    if (existingIdx >= 0) {
+      this.adapters[existingIdx] = adapter;
+    } else {
+      this.adapters.push(adapter);
+    }
+  }
+
+  async detectProvider(rootPath: string): Promise<ProviderAdapter> {
+    for (const adapter of this.adapters) {
+      if (await adapter.detect(rootPath)) {
+        return adapter;
+      }
+    }
+    return this.fallback;
+  }
+
+  getById(id: string): ProviderAdapter | undefined {
+    if (id === this.fallback.id) {
+      return this.fallback;
+    }
+    return this.adapters.find((a) => a.id === id);
+  }
+
+  getFallback(): GenericAdapter {
+    return this.fallback;
+  }
+
+  list(): ProviderAdapter[] {
+    return [...this.adapters];
+  }
+}

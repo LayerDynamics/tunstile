@@ -4,3 +4,8 @@ export * from './security/redact.js';
 export * from './db/schema.js';
 export * from './db/store.js';
 export * from './scanner/walker.js';
+export * from './adapters/types.js';
+export * from './adapters/jsonl-stream.js';
+export * from './adapters/generic.js';
+export * from './adapters/registry.js';
+export * from './adapters/codex.js';

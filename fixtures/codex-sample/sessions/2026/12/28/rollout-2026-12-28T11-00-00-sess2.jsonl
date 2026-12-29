@@ -1,0 +1,9 @@
+{"timestamp":"2026-12-28T11:00:00.000Z","type":"session_meta","payload":{"id":"sess2","cwd":"/repos/beta","cli_version":"0.1.0","originator":"codex_cli_rs","model":"gpt-5.4"}}
+{"timestamp":"2026-12-28T11:00:01.000Z","type":"turn_context","payload":{"cwd":"/repos/beta","model":"gpt-5.4"}}
+{"timestamp":"2026-12-28T11:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the failing build script"}]}}
+{"timestamp":"2026-12-28T11:00:10.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-b1","name":"shell","arguments":"{\"cmd\":\"pnpm build\"}"}}
+{"timestamp":"2026-12-28T11:00:10.500Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-b1","output":"Exit code: 1\nBuild failed"}}
+{"timestamp":"2026-12-28T11:00:20.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-b2","name":"shell","arguments":"{\"cmd\":\"pnpm build\"}"}}
+{"timestamp":"2026-12-28T11:00:20.400Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-b2","output":"Exit code: 1\nBuild failed again"}}
+{"timestamp":"2026-12-28T11:00:50.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":4000,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0},"total_token_usage":{"input_tokens":4000,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0}}}}
+{"timestamp":"2026-12-28T11:01:00.000Z","type":"event_msg","payload":{"type":"error","message":"Command exited with status 1 twice; aborting."}}

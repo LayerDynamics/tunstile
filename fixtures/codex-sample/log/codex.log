@@ -1,0 +1,10 @@
+2026-12-28T10:00:00Z INFO codex starting session sess1
+2026-12-28T10:00:01Z INFO loaded config model=gpt-5.4
+2026-12-28T10:00:10Z INFO invoking tool shell
+2026-12-28T10:00:11Z INFO tool shell exited with 0
+2026-12-28T10:00:20Z INFO invoking tool apply_patch
+2026-12-28T10:00:20Z INFO tool apply_patch exited with 0
+2026-12-28T10:02:00Z INFO session sess1 completed
+2026-12-28T11:00:00Z INFO codex starting session sess2
+2026-12-28T11:00:10Z WARN tool shell exited with 1
+2026-12-28T11:01:00Z ERROR session sess2 failed after retry
