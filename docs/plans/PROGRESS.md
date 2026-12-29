@@ -11,7 +11,7 @@
 
 | Task | Milestone | Deliverable | Status | Commits | Tests | Notes |
 |------|-----------|-------------|--------|---------|-------|-------|
-| 1 | M1 | Monorepo scaffold, types, secure paths | Pending | — | — | — |
+| 1 | M1 | Monorepo scaffold, types, secure paths | Done | `c20afd3` | 10/10 pass (`paths.test.ts`), typecheck & build pass | `better-sqlite3@13.2.0` for Node v26 |
 | 2 | M1 | Secret redactor & `better-sqlite3` IndexStore | Pending | — | — | — |
 | 3 | M1 | Streaming walker, SHA-256 hasher, root discoverer | Pending | — | — | — |
 | 4 | M2 | Adapter registry, JSONL streamer, Generic & Codex adapters | Pending | — | — | — |
@@ -44,3 +44,4 @@
 | 2026-12-29 | Custom SVG charts (Tailwind + plain CSS only) | Confirmed by user; satisfies SPEC §2.3/§3.2 | — |
 | 2026-12-29 | Explicit roots + recursive `.codex/` auto-discoverer | Confirmed by user (OQ-6) | — |
 | 2026-12-29 | `better-sqlite3` with WAL mode & `@electron/rebuild` | Confirmed by user | Re-plan to `node:sqlite` if ABI fails |
+| 2026-12-29 | Pin `better-sqlite3@^13.2.0` | `11.x` fails to compile on Node v26.13.1 V8 headers | Check Electron 35+ ABI in Task 8 |
