@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+coverage/
+.superpowers/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+.env
+.env.*

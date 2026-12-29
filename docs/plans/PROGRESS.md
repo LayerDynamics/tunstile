@@ -1,0 +1,46 @@
+# Turnstile v1 Development Progress
+
+**Spec:** [SPEC-1-turnstile.md](../specs/SPEC-1-turnstile.md)
+**Plan:** [PLAN-1-turnstile-v1.md](./PLAN-1-turnstile-v1.md)
+**Branch:** `feat/turnstile-v1`
+**Last Updated:** 2026-12-29
+
+---
+
+## Task Status
+
+| Task | Milestone | Deliverable | Status | Commits | Tests | Notes |
+|------|-----------|-------------|--------|---------|-------|-------|
+| 1 | M1 | Monorepo scaffold, types, secure paths | Pending | — | — | — |
+| 2 | M1 | Secret redactor & `better-sqlite3` IndexStore | Pending | — | — | — |
+| 3 | M1 | Streaming walker, SHA-256 hasher, root discoverer | Pending | — | — | — |
+| 4 | M2 | Adapter registry, JSONL streamer, Generic & Codex adapters | Pending | — | — | — |
+| 5 | M2 | Incremental `ScanOrchestrator` & `chokidar` `RootWatcher` | Pending | — | — | — |
+| 6 | M2 | SQL `MetricsEngine` & JSON/CSV exporter | Pending | — | — | — |
+| 7 | M3 | `@turnstile/cli` package | Pending | — | — | — |
+| 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Pending | — | — | — |
+| 9 | M4 | Fuzzing & NFR stress benchmarks (FR-23, OQ-7) | Pending | — | — | — |
+| 10 | M4 | macOS arm64 packaging, README & E2E smoke check | Pending | — | — | — |
+
+---
+
+## NFR Benchmark Results (Task 9)
+
+| Metric | Target (SPEC §2.2 / FR-23) | Actual | Status |
+|--------|---------------------------|--------|--------|
+| Initial scan throughput (200 MB mixed) | `>= 50 MB/s` | TBD | Pending |
+| Peak RSS on 1.5 GB single rollout JSONL | `< 1024 MB` | TBD | Pending |
+| No-change incremental rescan (100k files) | `< 2000 ms` | TBD | Pending |
+| Dashboard query latency (p95, uncached) | `< 300 ms` | TBD | Pending |
+| Malformed-input fuzz test (200 files) | 0 throws, 0 source writes | TBD | Pending |
+
+---
+
+## Rulings & Decisions Log
+
+| Date | Decision | Rationale | Cost if Wrong |
+|------|----------|-----------|---------------|
+| 2026-12-29 | Full v1 scope (M1–M4) | Confirmed by user | — |
+| 2026-12-29 | Custom SVG charts (Tailwind + plain CSS only) | Confirmed by user; satisfies SPEC §2.3/§3.2 | — |
+| 2026-12-29 | Explicit roots + recursive `.codex/` auto-discoverer | Confirmed by user (OQ-6) | — |
+| 2026-12-29 | `better-sqlite3` with WAL mode & `@electron/rebuild` | Confirmed by user | Re-plan to `node:sqlite` if ABI fails |
