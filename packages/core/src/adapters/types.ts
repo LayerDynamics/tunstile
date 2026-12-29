@@ -8,6 +8,7 @@ export interface AdapterFileInput {
   relPath: string;
   size: number;
   mtimeMs: number;
+  signal?: AbortSignal;
 }
 
 export interface ProviderAdapter {

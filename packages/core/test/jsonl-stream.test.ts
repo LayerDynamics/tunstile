@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -17,7 +18,7 @@ async function makeTempDir(): Promise<string> {
 
 async function collectLines(
   filePath: string,
-  options?: { maxLineBytes?: number; chunkSize?: number },
+  options?: { maxLineBytes?: number; chunkSize?: number; signal?: AbortSignal },
 ): Promise<JsonlLineResult[]> {
   const results: JsonlLineResult[] = [];
   for await (const item of streamJsonlLines(filePath, options)) {
@@ -147,7 +148,69 @@ describe('streamJsonlLines', () => {
       lineNumber: 1,
       truncated: true,
       error: 'line_exceeds_max_bytes',
+      isEof: true,
     });
     expect(results[0]?.rawExcerpt).toHaveLength(1024);
+  });
+
+  it('strips leading UTF-8 BOM on line 1 even with 1-byte chunks', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'bom.jsonl');
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    await fs.writeFile(filePath, Buffer.concat([bom, Buffer.from('{"a":1}\n{"b":2}', 'utf8')]));
+
+    const results = await collectLines(filePath, { chunkSize: 1 });
+    expect(results).toEqual([
+      { lineNumber: 1, parsed: { a: 1 } },
+      { lineNumber: 2, parsed: { b: 2 }, isEof: true },
+    ]);
+  });
+
+  it('trims incomplete trailing UTF-8 bytes at the 1024-byte rawExcerpt boundary', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'utf8-split.jsonl');
+    // 1023 ASCII bytes + 4-byte emoji (so byte 1024 cuts mid-codepoint) + rest
+    const prefix = `{"k":"${'a'.repeat(1017)}`; // 1023 bytes
+    const content = `${prefix}\u{1F600}${'z'.repeat(1000)}"}\n`;
+    await fs.writeFile(filePath, content, 'utf8');
+
+    const results = await collectLines(filePath, { maxLineBytes: 512 });
+    expect(results).toHaveLength(1);
+    expect(results[0]?.error).toBe('line_exceeds_max_bytes');
+    expect(results[0]?.isEof).toBeUndefined();
+    expect(results[0]?.rawExcerpt).not.toContain('\uFFFD');
+    expect(results[0]?.rawExcerpt?.length).toBe(1023);
+  });
+
+  it('emits invalid_json (not truncated_json) for valid non-object JSON values at EOF', async () => {
+    const dir = await makeTempDir();
+    for (const value of ['null', '[1,2,3]', '42', '"hi"']) {
+      const filePath = path.join(dir, `non-obj-${value.length}.jsonl`);
+      await fs.writeFile(filePath, value, 'utf8');
+      const results = await collectLines(filePath);
+      expect(results).toEqual([
+        {
+          lineNumber: 1,
+          rawExcerpt: value,
+          error: 'invalid_json',
+          isEof: true,
+        },
+      ]);
+    }
+  });
+
+  it('rejects FIFO non-blockingly and respects AbortSignal', async () => {
+    const dir = await makeTempDir();
+    if (process.platform !== 'win32') {
+      const fifoPath = path.join(dir, 'pipe.jsonl');
+      execFileSync('mkfifo', [fifoPath]);
+      await expect(collectLines(fifoPath)).rejects.toThrow(/Not a regular file/);
+    }
+
+    const filePath = path.join(dir, 'abort.jsonl');
+    await fs.writeFile(filePath, '{"a":1}\n', 'utf8');
+    const controller = new AbortController();
+    controller.abort();
+    await expect(collectLines(filePath, { signal: controller.signal })).rejects.toThrow();
   });
 });

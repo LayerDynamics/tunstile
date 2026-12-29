@@ -534,4 +534,219 @@ describe('CodexAdapter', () => {
     expect(merged.warnings?.[0]).toContain('[REDACTED:OPENAI_KEY]');
     expect(merged.warnings?.[0]).not.toContain(secret);
   });
+
+  it('rejects registering reserved generic id and isolates throwing detect()', async () => {
+    const registry = new AdapterRegistry();
+    expect(() =>
+      registry.register({
+        id: 'generic',
+        name: 'Shadow',
+        folderSignature: '',
+        schemaVersion: '9.9.9',
+        detect: async () => true,
+        classify: () => 'other',
+        canParse: () => false,
+        async *parse() {},
+      }),
+    ).toThrow(/generic/);
+
+    registry.register({
+      id: 'boom',
+      name: 'Boom',
+      folderSignature: '',
+      schemaVersion: '1.0.0',
+      detect: async () => {
+        throw new Error('detect boom');
+      },
+      classify: () => 'other',
+      canParse: () => false,
+      async *parse() {},
+    });
+    registry.register(new CodexAdapter());
+
+    const detected = await registry.detectProvider(FIXTURE_ROOT);
+    expect(detected.id).toBe('codex');
+  });
+
+  it('tightens detect(), routes nested auth.json & nested package.json, and classifies dotfiles', async () => {
+    const generic = new GenericAdapter();
+    expect(generic.classify('.env')).toBe('config');
+    expect(generic.classify('credentials.json')).toBe('config');
+
+    const nonCodex = await makeTempDir();
+    await fsp.writeFile(path.join(nonCodex, 'config.toml'), '[app]\nname = "demo"\n');
+    expect(await adapter.detect(nonCodex)).toBe(false);
+
+    const codexConfig = await makeTempDir();
+    await fsp.writeFile(path.join(codexConfig, 'config.toml'), 'approval_policy = "on-request"\n');
+    expect(await adapter.detect(codexConfig)).toBe(true);
+
+    expect(adapter.canParse('workspaces/proj/package.json')).toBe(false);
+    expect(adapter.canParse('sub/auth.json')).toBe(true);
+    const dir = await makeTempDir();
+    await fsp.mkdir(path.join(dir, 'sub'), { recursive: true });
+    await fsp.writeFile(path.join(dir, 'sub/auth.json'), '{"token":"NEVERREAD"}');
+    const authFile = await makeFileInput(dir, 'sub/auth.json', 20);
+    const mergedAuth = mergeBundles(
+      await collectBundles(
+        adapter.parse({ ...authFile, absPath: path.join(dir, 'nonexistent-auth.json') }),
+      ),
+    );
+    expect(mergedAuth.fileExcerpt).toBe('[REDACTED:AUTH_FILE]');
+  });
+
+  it('redacts secrets straddling the 4 KiB excerpt read boundary and trims partial tail at truncation', async () => {
+    const dir = await makeTempDir();
+    const secret = 'sk-proj-1234567890abcdefghijklmnop';
+    const padding = 'a'.repeat(4080) + ' ';
+    const trailing = ' ' + 'b'.repeat(600);
+    await fsp.writeFile(path.join(dir, 'codex.log'), padding + secret + trailing, 'utf8');
+
+    const file = await makeFileInput(dir, 'codex.log', 21);
+    const merged = mergeBundles(await collectBundles(adapter.parse(file)));
+    expect(merged.fileExcerpt).not.toContain('sk-proj-');
+
+    // Secret starting right near byte 4096+256 cut off mid-token must be trimmed at whitespace.
+    const partialSecret = 'sk-proj-999988887777666655554444';
+    const tailStraddle = 'x'.repeat(4340) + ' ' + partialSecret + ' trailing';
+    await fsp.writeFile(path.join(dir, 'boundary.log'), tailStraddle, 'utf8');
+    const file2 = await makeFileInput(dir, 'boundary.log', 22);
+    const merged2 = mergeBundles(await collectBundles(adapter.parse(file2)));
+    expect(merged2.fileExcerpt).not.toContain('sk-proj-');
+  });
+
+  it('handles mixed/duplicate token_count, clamped cached pricing, and model suffix matching', async () => {
+    const dir = await makeTempDir();
+    const rel = 'sessions/rollout-2026-12-28T09-00-00-tok1.jsonl';
+    await fsp.mkdir(path.join(dir, 'sessions'), { recursive: true });
+    await fsp.writeFile(
+      path.join(dir, rel),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-28T09:00:00.000Z',
+          type: 'session_meta',
+          payload: { id: 'tok1', cwd: 'C:\\', model: 'gpt-4o-2024-11-20' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-28T09:00:01.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 1000, cached_input_tokens: 2000, output_tokens: 100, reasoning_output_tokens: 0 },
+              total_token_usage: { input_tokens: 1000, cached_input_tokens: 2000, output_tokens: 100, reasoning_output_tokens: 0 },
+            },
+          },
+        }),
+        // Duplicate status update with identical total -> skipped
+        JSON.stringify({
+          timestamp: '2026-12-28T09:00:02.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 1000, cached_input_tokens: 2000, output_tokens: 100, reasoning_output_tokens: 0 },
+              total_token_usage: { input_tokens: 1000, cached_input_tokens: 2000, output_tokens: 100, reasoning_output_tokens: 0 },
+            },
+          },
+        }),
+        // last_token_usage only -> added to running total (total=1500)
+        JSON.stringify({
+          timestamp: '2026-12-28T09:00:03.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 50, reasoning_output_tokens: 0 },
+            },
+          },
+        }),
+        // Both present with total=1800 -> delta=300 (not 999!)
+        JSON.stringify({
+          timestamp: '2026-12-28T09:00:04.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 999, cached_input_tokens: 0, output_tokens: 99, reasoning_output_tokens: 0 },
+              total_token_usage: { input_tokens: 1800, cached_input_tokens: 2000, output_tokens: 180, reasoning_output_tokens: 0 },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    const file = await makeFileInput(dir, rel, 23);
+    const merged = mergeBundles(await collectBundles(adapter.parse(file)));
+
+    expect(merged.workspaces[0]?.path).toBe('C:/');
+    expect(merged.usage).toHaveLength(3);
+    expect(merged.usage[0]?.tokensIn).toBe(1000);
+    // cached clamped to tokensIn=1000: (0 * 2.5 + 1000 * 1.25 + 100 * 10) / 1e6 = 0.00225
+    expect(merged.usage[0]?.costUsd).toBeCloseTo(0.00225, 8);
+    expect(merged.usage[1]?.tokensIn).toBe(500);
+    expect(merged.usage[2]?.tokensIn).toBe(300);
+
+    // o3-mini must remain distinct from o3 (unknown pricing -> null)
+    const o3Rel = 'sessions/rollout-2026-12-28T09-10-00-o3mini.jsonl';
+    await fsp.writeFile(
+      path.join(dir, o3Rel),
+      [
+        JSON.stringify({ timestamp: '2026-12-28T09:10:00.000Z', type: 'session_meta', payload: { id: 'o3mini', model: 'o3-mini' } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:10:01.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100, reasoning_output_tokens: 0 } } } }),
+      ].join('\n') + '\n',
+    );
+    const o3Merged = mergeBundles(await collectBundles(adapter.parse(await makeFileInput(dir, o3Rel, 24))));
+    expect(o3Merged.usage[0]?.costUsd).toBeNull();
+  });
+
+  it('parses metadata.exit_code, anchors EXIT_CODE_RE, respects explicit exit_code 0, and rejects bad timestamps', async () => {
+    const dir = await makeTempDir();
+    const rel = 'sessions/rollout-2026-12-28T09-20-00-exit1.jsonl';
+    await fsp.mkdir(path.join(dir, 'sessions'), { recursive: true });
+    await fsp.writeFile(
+      path.join(dir, rel),
+      [
+        JSON.stringify({ timestamp: '2026-02-31', type: 'session_meta', payload: { id: 'exit1' } }),
+        JSON.stringify({ timestamp: '1', type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell' } }),
+        JSON.stringify({ timestamp: 1, type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', exit_code: 0, output: 'Error: harmless log line' } }),
+        JSON.stringify({ timestamp: 1e15, type: 'response_item', payload: { type: 'function_call', call_id: 'c2', name: 'shell' } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:20:05.000Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c2', output: JSON.stringify({ metadata: { exit_code: 2 }, output: 'boom' }) } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:20:06.000Z', type: 'response_item', payload: { type: 'function_call', call_id: 'c3', name: 'shell' } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:20:07.000Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c3', output: 'stdout mentions Exit code: 99 in middle' } }),
+      ].join('\n') + '\n',
+    );
+    const merged = mergeBundles(await collectBundles(adapter.parse(await makeFileInput(dir, rel, 25))));
+    expect(merged.toolCalls[0]).toMatchObject({ callId: 'c1', exitStatus: 0, isError: false, startedAt: null, endedAt: null });
+    expect(merged.toolCalls[1]).toMatchObject({ callId: 'c2', exitStatus: 2, isError: true, startedAt: null });
+    expect(merged.toolCalls[2]).toMatchObject({ callId: 'c3', exitStatus: 0, isError: false, isRetry: true });
+  });
+
+  it('handles turn_aborted as abandoned, resets assistant state, skips 0-byte rollouts, and sets rawSessionId on history', async () => {
+    const dir = await makeTempDir();
+    await fsp.mkdir(path.join(dir, 'sessions'), { recursive: true });
+
+    // 0-byte rollout yields nothing
+    const emptyRel = 'sessions/rollout-2026-12-28T09-30-00-empty.jsonl';
+    await fsp.writeFile(path.join(dir, emptyRel), '');
+    expect(await collectBundles(adapter.parse(await makeFileInput(dir, emptyRel, 26)))).toEqual([]);
+
+    // turn_aborted after assistant message -> abandoned (not completed, not failed)
+    const abortedRel = 'sessions/rollout-2026-12-28T09-31-00-abrt.jsonl';
+    await fsp.writeFile(
+      path.join(dir, abortedRel),
+      [
+        JSON.stringify({ timestamp: '2026-12-28T09:31:00.000Z', type: 'session_meta', payload: { id: 'abrt' } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:31:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'working' } }),
+        JSON.stringify({ timestamp: '2026-12-28T09:31:02.000Z', type: 'event_msg', payload: { type: 'turn_aborted', message: 'cancelled' } }),
+      ].join('\n') + '\n',
+    );
+    const abortedMerged = mergeBundles(await collectBundles(adapter.parse(await makeFileInput(dir, abortedRel, 27))));
+    expect(abortedMerged.sessions[0]?.outcome).toBe('abandoned');
+
+    // history.jsonl sets rawSessionId alongside sessionId
+    const histFile = await makeFileInput(FIXTURE_ROOT, 'history.jsonl', 28);
+    const histMerged = mergeBundles(await collectBundles(adapter.parse(histFile)));
+    expect(histMerged.events[0]?.sessionId).toBe('sess1');
+    expect(histMerged.events[0]?.rawSessionId).toBe('sess1');
+  });
 });

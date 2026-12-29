@@ -4,7 +4,13 @@ import type { AdapterFileInput, ProviderAdapter } from './types.js';
 
 const LOG_SEGMENTS = new Set(['log', 'logs']);
 const SESSION_SEGMENTS = new Set(['sessions', 'transcripts', 'history']);
-const CONFIG_BASENAMES = new Set(['config.json', 'settings.json', 'auth.json']);
+const CONFIG_BASENAMES = new Set([
+  'config.json',
+  'settings.json',
+  'auth.json',
+  '.env',
+  'credentials.json',
+]);
 const WORKSPACE_SEGMENTS = new Set(['workspaces', 'projects']);
 const ARTIFACT_SEGMENTS = new Set(['artifacts', 'skills', 'prompts']);
 
@@ -64,7 +70,10 @@ export class GenericAdapter implements ProviderAdapter {
     }
 
     const normalized = normalizeRelPath(file.relPath);
+    const basename = path.posix.basename(normalized);
     const ext = path.posix.extname(normalized).replace(/^\./, '').toLowerCase();
+    const artifactType =
+      ext || (basename.startsWith('.') ? basename.slice(1).toLowerCase() || 'file' : 'binary');
     yield {
       workspaces: [],
       sessions: [],
@@ -75,7 +84,7 @@ export class GenericAdapter implements ProviderAdapter {
           fileId: file.fileId,
           sessionId: null,
           linkConfidence: 'unlinked',
-          artifactType: ext || 'binary',
+          artifactType,
           size: file.size,
         },
       ],

@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import { openRegularFileReadStream } from '../scanner/walker.js';
 
 const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CHUNK_SIZE = 65536;
@@ -8,9 +8,46 @@ const ERROR_EXCERPT_CHARS = 512;
 export interface JsonlLineResult {
   lineNumber: number;
   parsed?: Record<string, unknown>;
+  /** Unredacted excerpt of malformed or oversized line content; callers must redact before persisting. */
   rawExcerpt?: string;
   truncated?: boolean;
   error?: string;
+  /** True when emitted at EOF without a trailing newline (`0x0A`). */
+  isEof?: boolean;
+}
+
+/**
+ * Removes incomplete trailing multi-byte UTF-8 continuation/lead bytes so decoding
+ * a byte-sliced buffer does not produce a trailing replacement character (`\uFFFD`).
+ */
+export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  let end = buf.length;
+  let back = 0;
+  while (end > 0 && back < 4) {
+    const b = buf[end - 1]!;
+    if ((b & 0x80) === 0) {
+      return buf;
+    }
+    if ((b & 0xc0) === 0xc0) {
+      const expectedLen =
+        (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+      const actualLen = buf.length - (end - 1);
+      if (actualLen < expectedLen) {
+        return buf.subarray(0, end - 1);
+      }
+      return buf;
+    }
+    end -= 1;
+    back += 1;
+  }
+  return buf;
+}
+
+function stripLeadingBom(buf: Buffer): Buffer {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3);
+  }
+  return buf;
 }
 
 function appendExcerpt(
@@ -35,18 +72,24 @@ function finalizeLine(
   isEof: boolean,
 ): JsonlLineResult | null {
   if (discarding) {
-    const rawExcerpt = Buffer.concat(excerptChunks)
-      .subarray(0, OVERSIZED_EXCERPT_BYTES)
-      .toString('utf8');
+    let rawBuf: Buffer = Buffer.concat(excerptChunks).subarray(0, OVERSIZED_EXCERPT_BYTES);
+    if (lineNumber === 1) {
+      rawBuf = stripLeadingBom(rawBuf);
+    }
+    const rawExcerpt = trimIncompleteUtf8Tail(rawBuf).toString('utf8');
     return {
       lineNumber,
       truncated: true,
       rawExcerpt,
       error: 'line_exceeds_max_bytes',
+      ...(isEof ? { isEof: true } : {}),
     };
   }
 
   let buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+  if (lineNumber === 1) {
+    buf = stripLeadingBom(buf);
+  }
   if (buf.length > 0 && buf[buf.length - 1] === 0x0d) {
     buf = buf.subarray(0, buf.length - 1);
   }
@@ -64,6 +107,7 @@ function finalizeLine(
       lineNumber,
       rawExcerpt: lineStr.slice(0, ERROR_EXCERPT_CHARS),
       error: isEof ? 'truncated_json' : 'invalid_json',
+      ...(isEof ? { isEof: true } : {}),
     };
   }
 
@@ -71,28 +115,39 @@ function finalizeLine(
     return {
       lineNumber,
       rawExcerpt: lineStr.slice(0, ERROR_EXCERPT_CHARS),
-      error: isEof ? 'truncated_json' : 'invalid_json',
+      error: 'invalid_json',
+      ...(isEof ? { isEof: true } : {}),
     };
   }
 
   return {
     lineNumber,
     parsed: parsed as Record<string, unknown>,
+    ...(isEof ? { isEof: true } : {}),
   };
 }
 
 /**
  * Streams a JSONL file line-by-line using byte-level 0x0A scanning and bounded per-line memory.
  * Lines exceeding `maxLineBytes` are discarded after retaining the first 1024 bytes as `rawExcerpt`.
+ * Note: emitted `rawExcerpt` values are unredacted; callers must redact them before persisting.
  */
 export async function* streamJsonlLines(
   filePath: string,
-  options?: { maxLineBytes?: number; chunkSize?: number },
+  options?: { maxLineBytes?: number; chunkSize?: number; signal?: AbortSignal },
 ): AsyncGenerator<JsonlLineResult> {
   const maxLineBytes = options?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
   const chunkSize = options?.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  const signal = options?.signal;
 
-  const stream = fs.createReadStream(filePath, { highWaterMark: chunkSize });
+  signal?.throwIfAborted();
+  const streamOptions: { highWaterMark: number; signal?: AbortSignal } = {
+    highWaterMark: chunkSize,
+  };
+  if (signal !== undefined) {
+    streamOptions.signal = signal;
+  }
+  const stream = await openRegularFileReadStream(filePath, streamOptions);
 
   let lineNumber = 1;
   let chunks: Buffer[] = [];
@@ -102,6 +157,7 @@ export async function* streamJsonlLines(
   let excerptBytes = 0;
 
   for await (const rawChunk of stream) {
+    signal?.throwIfAborted();
     const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
     let offset = 0;
 

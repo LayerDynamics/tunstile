@@ -1,5 +1,6 @@
 import type * as Database from 'better-sqlite3';
-import * as fs from 'node:fs';
+import type * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { AdapterFileInput, ProviderAdapter } from '../adapters/types.js';
@@ -12,11 +13,12 @@ import type {
   ScanReport,
   SessionRecord,
 } from '../types.js';
-import { hashFileStream, walkRoot } from './walker.js';
+import { hashFileStream, normalizeRootPath, walkRoot } from './walker.js';
 
 const PROGRESS_INTERVAL_MS = 100;
 const MAX_WARNING_ITEMS = 20;
 const MAX_WARNING_CHARS = 512;
+const STUB_FALLBACK_STARTED_AT = '9999-12-31T23:59:59.999Z';
 
 export interface ScanRootOptions {
   full?: boolean;
@@ -45,13 +47,23 @@ function toPosixRelPath(rootPath: string, absPath: string): string {
   return path.relative(rootPath, absPath).split(path.sep).join('/');
 }
 
-function normalizeRootPath(rootPath: string): string {
-  const resolved = path.resolve(rootPath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
+function addMinimalPrefix(prefixes: string[], rawPrefix: string): void {
+  const prefix = rawPrefix.replace(/\/+$/, '');
+  if (prefix.length === 0) {
+    return;
   }
+  for (const existing of prefixes) {
+    if (prefix === existing || prefix.startsWith(`${existing}/`)) {
+      return;
+    }
+  }
+  const descendantPrefix = `${prefix}/`;
+  for (let i = prefixes.length - 1; i >= 0; i -= 1) {
+    if (prefixes[i]!.startsWith(descendantPrefix)) {
+      prefixes.splice(i, 1);
+    }
+  }
+  prefixes.push(prefix);
 }
 
 /**
@@ -85,13 +97,10 @@ export class ScanOrchestrator {
     remappedSessionIds: Map<string, string>,
     onCollisionWarning: (warning: string) => void,
   ): { bundle: ExtractedFileBundle; stubIds: string[] } | 'defer' {
-    const remapSessionId = (id: string, isSessionDefinition: boolean): string => {
+    const remapOwnedSessionId = (id: string): string => {
       const existing = remappedSessionIds.get(id);
       if (existing !== undefined) {
         return existing;
-      }
-      if (!isSessionDefinition) {
-        return id;
       }
       const owner = this.store.getSessionOwnerFileId(id);
       if (owner !== null && owner !== meta.fileId) {
@@ -105,27 +114,39 @@ export class ScanOrchestrator {
       return id;
     };
 
-    // Remap any session definitions owned by another file first so child rows follow consistently.
+    // Check session ownership on definitions and every owned child reference so
+    // chunk 1 of a multi-chunk rollout remaps immediately without colliding.
     const remappedSessions = chunk.sessions.map((s) => {
-      const mappedId = remapSessionId(s.id, true);
+      const mappedId = remapOwnedSessionId(s.id);
       return mappedId === s.id ? s : { ...s, id: mappedId };
     });
 
-    const mapRef = (id: string): string => remappedSessionIds.get(id) ?? id;
-    const remappedEventsInput = chunk.events.map((ev) =>
-      ev.sessionId === null ? ev : { ...ev, sessionId: mapRef(ev.sessionId) },
-    );
-    const remappedToolCallsInput = chunk.toolCalls.map((tc) => ({
-      ...tc,
-      sessionId: mapRef(tc.sessionId),
-    }));
-    const remappedUsageInput = chunk.usage.map((u) => ({
-      ...u,
-      sessionId: mapRef(u.sessionId),
-    }));
-    const remappedArtifactsInput = chunk.artifacts.map((a) =>
-      a.sessionId === null ? a : { ...a, sessionId: mapRef(a.sessionId) },
-    );
+    const remappedEventsInput = chunk.events.map((ev) => {
+      if (ev.sessionId === null) {
+        return ev;
+      }
+      if (ev.type === 'prompt_history') {
+        const mapped = remappedSessionIds.get(ev.sessionId) ?? ev.sessionId;
+        return mapped === ev.sessionId ? ev : { ...ev, sessionId: mapped };
+      }
+      const mapped = remapOwnedSessionId(ev.sessionId);
+      return mapped === ev.sessionId ? ev : { ...ev, sessionId: mapped };
+    });
+    const remappedToolCallsInput = chunk.toolCalls.map((tc) => {
+      const mapped = remapOwnedSessionId(tc.sessionId);
+      return mapped === tc.sessionId ? tc : { ...tc, sessionId: mapped };
+    });
+    const remappedUsageInput = chunk.usage.map((u) => {
+      const mapped = remapOwnedSessionId(u.sessionId);
+      return mapped === u.sessionId ? u : { ...u, sessionId: mapped };
+    });
+    const remappedArtifactsInput = chunk.artifacts.map((a) => {
+      if (a.sessionId === null) {
+        return a;
+      }
+      const mapped = remapOwnedSessionId(a.sessionId);
+      return mapped === a.sessionId ? a : { ...a, sessionId: mapped };
+    });
 
     const sessionsInChunk = new Set(remappedSessions.map((s) => s.id));
     const hasSession = (id: string): boolean => sessionsInChunk.has(id) || this.sessionExists(id);
@@ -144,7 +165,6 @@ export class ScanOrchestrator {
       return 'defer';
     }
 
-    const fallbackTs = new Date(meta.mtimeMs).toISOString();
     const earliestTsBySession = new Map<string, string>();
     const noteTs = (sessionId: string, ts: string | null): void => {
       if (!ts) {
@@ -162,7 +182,11 @@ export class ScanOrchestrator {
         return ev;
       }
       if (ev.type === 'prompt_history') {
-        return { ...ev, sessionId: null };
+        return {
+          ...ev,
+          sessionId: null,
+          rawSessionId: ev.rawSessionId ?? ev.sessionId,
+        };
       }
       stubIds.add(ev.sessionId);
       noteTs(ev.sessionId, ev.timestamp);
@@ -180,6 +204,12 @@ export class ScanOrchestrator {
       if (!hasSession(u.sessionId)) {
         stubIds.add(u.sessionId);
         noteTs(u.sessionId, u.timestamp);
+      }
+    }
+
+    for (const a of remappedArtifactsInput) {
+      if (a.sessionId !== null && !hasSession(a.sessionId)) {
+        stubIds.add(a.sessionId);
       }
     }
 
@@ -204,7 +234,7 @@ export class ScanOrchestrator {
       rootId: meta.rootId,
       providerId: meta.providerId,
       workspaceId: null,
-      startedAt: earliestTsBySession.get(id) ?? fallbackTs,
+      startedAt: earliestTsBySession.get(id) ?? STUB_FALLBACK_STARTED_AT,
       endedAt: null,
       durationMs: null,
       outcome: 'unknown',
@@ -237,6 +267,10 @@ export class ScanOrchestrator {
     hash: string,
     errorMessage: string,
   ): void {
+    const prev = this.store.getFileFingerprint(rootId, relPath);
+    if (prev !== undefined) {
+      this.store.clearFileExtractedData(prev.id);
+    }
     this.store.upsertFileMeta({
       rootId,
       relPath,
@@ -281,10 +315,12 @@ export class ScanOrchestrator {
 
     signal?.throwIfAborted();
 
+    // Mark as failed/in-progress until all chunks finish and all session refs resolve,
+    // so a hard crash mid-parse forces a retry on the next incremental scan.
     const fileId = this.store.upsertFileMeta({
       ...fileMetaBase,
-      parseStatus: targetStatus,
-      parseError: null,
+      parseStatus: 'failed',
+      parseError: 'scan_in_progress',
       excerpt: null,
       updatedAt: new Date().toISOString(),
     });
@@ -299,6 +335,7 @@ export class ScanOrchestrator {
       relPath: entry.relPath,
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      ...(signal !== undefined ? { signal } : {}),
     };
 
     let fileExcerpt: string | null = null;
@@ -312,9 +349,10 @@ export class ScanOrchestrator {
       if (warnings.length >= MAX_WARNING_ITEMS) {
         return;
       }
-      if (!seenWarnings.has(warning)) {
-        seenWarnings.add(warning);
-        warnings.push(warning);
+      const sanitized = sanitizeParseError(warning);
+      if (!seenWarnings.has(sanitized)) {
+        seenWarnings.add(sanitized);
+        warnings.push(sanitized);
       }
     };
 
@@ -361,15 +399,18 @@ export class ScanOrchestrator {
         );
       }
 
-      if (warnings.length > 0) {
-        const warningSummary = sanitizeParseError(warnings.join('; '));
-        this.store.upsertFileMeta({
-          ...fileMetaBase,
-          parseStatus: targetStatus,
-          parseError: warningSummary,
-          excerpt: fileExcerpt,
-          updatedAt: new Date().toISOString(),
-        });
+      const warningSummary =
+        warnings.length > 0 ? sanitizeParseError(warnings.join('; ')) : null;
+      this.store.upsertFileMeta({
+        ...fileMetaBase,
+        parseStatus: targetStatus,
+        parseError: warningSummary,
+        excerpt: fileExcerpt,
+        updatedAt: new Date().toISOString(),
+      });
+
+      for (const sid of realSessionIds) {
+        this.store.relinkPromptHistoryForSession(sid);
       }
 
       return targetStatus;
@@ -419,9 +460,10 @@ export class ScanOrchestrator {
     let filesDeleted = 0;
     let bytesScanned = 0;
     let rootUnreadable = false;
+    let mutated = false;
     let lastProgressEmitMs = 0;
 
-    const seenRelPaths = new Set<string>();
+    this.store.initSeenPathsTempTable();
     const unreadablePrefixes: string[] = [];
     const deferredFiles: Array<{
       entry: { absPath: string; relPath: string; size: number; mtimeMs: number };
@@ -437,16 +479,20 @@ export class ScanOrchestrator {
         return;
       }
       lastProgressEmitMs = now;
-      onProgress({
-        rootId: root.id,
-        filesSeen,
-        filesParsed,
-        filesFallback,
-        filesSkipped,
-        filesFailed,
-        bytesScanned,
-        currentFile,
-      });
+      try {
+        onProgress({
+          rootId: root.id,
+          filesSeen,
+          filesParsed,
+          filesFallback,
+          filesSkipped,
+          filesFailed,
+          bytesScanned,
+          currentFile,
+        });
+      } catch {
+        // UI progress callback errors must never abort a scan.
+      }
     };
 
     const buildReport = (
@@ -481,10 +527,14 @@ export class ScanOrchestrator {
             emitProgress('');
             continue;
           }
-          const prefix = entry.relPath.replace(/\/+$/, '');
-          unreadablePrefixes.push(prefix);
+          addMinimalPrefix(unreadablePrefixes, entry.relPath);
+          if (entry.isDirectory) {
+            filesFailed += 1;
+            emitProgress(entry.relPath);
+            continue;
+          }
           filesSeen += 1;
-          seenRelPaths.add(entry.relPath);
+          this.store.markSeenPath(entry.relPath);
           this.upsertFailedFile(
             root.id,
             provider,
@@ -495,13 +545,14 @@ export class ScanOrchestrator {
             '',
             entry.error,
           );
+          mutated = true;
           filesFailed += 1;
           emitProgress(entry.relPath);
           continue;
         }
 
         filesSeen += 1;
-        seenRelPaths.add(entry.relPath);
+        this.store.markSeenPath(entry.relPath);
 
         const prev = this.store.getFileFingerprint(root.id, entry.relPath);
         const expectedAdapter = provider.canParse(entry.relPath)
@@ -528,7 +579,11 @@ export class ScanOrchestrator {
 
         let hash: string;
         try {
-          hash = await hashFileStream(entry.absPath);
+          hash = await hashFileStream(
+            entry.absPath,
+            undefined,
+            signal !== undefined ? { signal } : undefined,
+          );
         } catch (err) {
           if (isAbortError(err, signal)) {
             throw err;
@@ -543,6 +598,7 @@ export class ScanOrchestrator {
             '',
             formatError(err),
           );
+          mutated = true;
           filesFailed += 1;
           emitProgress(entry.relPath);
           continue;
@@ -551,11 +607,20 @@ export class ScanOrchestrator {
         if (!full && prev && sameAdapter && prev.hash === hash && prev.parseStatus !== 'failed') {
           bytesScanned += entry.size;
           this.store.updateFileMtime(prev.id, entry.mtimeMs);
+          mutated = true;
           filesSkipped += 1;
           emitProgress(entry.relPath);
           continue;
         }
 
+        // Defer history.jsonl until after all rollout files are processed so it is never
+        // double-parsed and prior prompt_history rows survive if a scan aborts mid-way.
+        if (entry.relPath.toLowerCase() === 'history.jsonl') {
+          deferredFiles.push({ entry, hash });
+          continue;
+        }
+
+        mutated = true;
         const outcome = await this.parseAndPersistFile(
           root.id,
           provider,
@@ -583,6 +648,7 @@ export class ScanOrchestrator {
 
       for (const deferred of deferredFiles) {
         signal?.throwIfAborted();
+        mutated = true;
         const outcome = await this.parseAndPersistFile(
           root.id,
           provider,
@@ -605,16 +671,9 @@ export class ScanOrchestrator {
       signal?.throwIfAborted();
 
       if (!rootUnreadable) {
-        const existingPaths = this.store.listFilePathsForRoot(root.id);
-        const isUnderUnreadable = (relPath: string): boolean =>
-          unreadablePrefixes.some(
-            (prefix) => relPath === prefix || relPath.startsWith(`${prefix}/`),
-          );
-        const stalePaths = existingPaths.filter(
-          (p) => !seenRelPaths.has(p) && !isUnderUnreadable(p),
-        );
-        if (stalePaths.length > 0) {
-          filesDeleted = this.store.deleteFilesByRelPaths(root.id, stalePaths);
+        filesDeleted = this.store.deleteUnseenFilesExcludingPrefixes(root.id, unreadablePrefixes);
+        if (filesDeleted > 0) {
+          mutated = true;
         }
       }
 
@@ -627,6 +686,9 @@ export class ScanOrchestrator {
       emitProgress('', true);
       return report;
     } catch (err) {
+      if (mutated) {
+        this.store.invalidateSnapshots();
+      }
       if (isAbortError(err, signal)) {
         const cancelledReport = buildReport('cancelled', new Date().toISOString());
         this.store.finishScanRun(runId, cancelledReport);
@@ -643,11 +705,16 @@ export class ScanOrchestrator {
     rootPath: string,
     absPath: string,
   ): Promise<SingleFileScanStatus> {
-    const resolvedRoot = path.resolve(rootPath);
-    const resolvedAbs = path.resolve(absPath);
+    const resolvedRoot = normalizeRootPath(rootPath);
+    const resolvedAbs = normalizeRootPath(absPath);
     const relPath = toPosixRelPath(resolvedRoot, resolvedAbs);
 
-    if (relPath === '' || relPath.startsWith('../') || path.isAbsolute(relPath)) {
+    if (
+      relPath === '' ||
+      relPath === '..' ||
+      relPath.startsWith('../') ||
+      path.isAbsolute(relPath)
+    ) {
       return 'skipped';
     }
 
@@ -658,7 +725,7 @@ export class ScanOrchestrator {
 
     let stat: fs.Stats;
     try {
-      stat = await fs.promises.stat(resolvedAbs);
+      stat = await fsp.stat(resolvedAbs);
     } catch (err) {
       const code =
         err instanceof Error && 'code' in err && typeof err.code === 'string'

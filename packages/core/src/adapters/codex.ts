@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { openRegularFileReadStream } from '../scanner/walker.js';
 import { isSensitiveFilename, redactSecrets } from '../security/redact.js';
 import type {
   EventRecord,
@@ -15,23 +15,35 @@ import type {
   WorkspaceRecord,
 } from '../types.js';
 import { GenericAdapter } from './generic.js';
-import { streamJsonlLines } from './jsonl-stream.js';
+import { streamJsonlLines, trimIncompleteUtf8Tail } from './jsonl-stream.js';
 import type { AdapterFileInput, ProviderAdapter } from './types.js';
 
 const BATCH_SIZE = 500;
 const MAX_WARNINGS = 100;
 const MAX_PENDING_CALLS = 10_000;
+const MAX_WORKSPACES = 10_000;
+const MAX_FIELD_LEN = 256;
+const MAX_CWD_LEN = 4096;
+const MAX_SAFE_EXIT_CODE = 2_147_483_647;
 const EXCERPT_READ_BYTES = 4096;
+const EXCERPT_READ_OVERLAP_BYTES = 256;
 const EXCERPT_MAX_CHARS = 512;
+const PAYLOAD_REDACT_WINDOW = 16_384;
 
 const ROLLOUT_PATH_RE =
   /^(?:sessions\/(?:.+\/)?rollout-[^/]*\.jsonl|archived_sessions\/.+\.jsonl)$/i;
 const ROLLOUT_SESSION_ID_RE =
   /(?:^|\/)rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/i;
+const AUTH_JSON_RE = /(?:^|\/)auth\.json$/i;
 const LOG_PATH_RE = /^(?:log\/.+|.+\.log)$/i;
 const ARTIFACT_PATH_RE = /^(?:skills|prompts)\/.+/i;
-const JSON_CONFIG_RE = /\.json$/i;
-const EXIT_CODE_RE = /Exit code:\s*(-?\d+)/i;
+const JSON_CONFIG_RE = /^[^/]+\.json$/i;
+const EXIT_CODE_RE = /^\s*Exit code:\s*(-?\d+)\b/i;
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:Z|[+-]\d{2}:\d{2})?)?$/i;
+const CODEX_CONFIG_INDICATOR_RE =
+  /^\s*(?:model|approval_policy|sandbox_mode|mcp_servers|notify|model_reasoning_effort)\b|^\s*\[(?:mcp_servers|projects|profiles|notice|features)\b/m;
+const MODEL_SUFFIX_STRIP_RE = /(?:-\d{4}-\d{2}-\d{2}|-codex|-preview)$/i;
 
 interface TokenPricing {
   in: number;
@@ -78,10 +90,20 @@ function normalizeRelPath(relPath: string): string {
 
 function normalizeCwd(cwd: string): string {
   const normalized = cwd.replace(/\\/g, '/');
+  if (/^[A-Za-z]:\/+$/.test(normalized)) {
+    return `${normalized.slice(0, 2)}/`;
+  }
   if (normalized.length > 1 && normalized.endsWith('/')) {
     return normalized.replace(/\/+$/, '') || '/';
   }
   return normalized;
+}
+
+function capString(value: string | null, maxLen: number): string | null {
+  if (value === null) {
+    return null;
+  }
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
 }
 
 function sha256Prefix16(input: string): string {
@@ -92,6 +114,9 @@ function matchRoute(relPath: string): CodexRoute {
   const norm = normalizeRelPath(relPath);
   const lower = norm.toLowerCase();
 
+  if (AUTH_JSON_RE.test(norm)) {
+    return 'auth_json';
+  }
   if (ROLLOUT_PATH_RE.test(norm)) {
     return 'rollout';
   }
@@ -101,16 +126,13 @@ function matchRoute(relPath: string): CodexRoute {
   if (lower === 'config.toml') {
     return 'config_toml';
   }
-  if (lower === 'auth.json') {
-    return 'auth_json';
-  }
   if (LOG_PATH_RE.test(norm)) {
     return 'log';
   }
   if (ARTIFACT_PATH_RE.test(norm)) {
     return 'artifact';
   }
-  if (lower === 'models_cache.json' || lower === 'version.json' || JSON_CONFIG_RE.test(norm)) {
+  if (JSON_CONFIG_RE.test(norm)) {
     return 'json_config';
   }
   return 'unhandled';
@@ -129,13 +151,36 @@ function asNonEmptyString(value: unknown): string | null {
 
 function asNonNegativeInt(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.round(value);
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.round(value));
   }
   return 0;
 }
 
 function parseTimestamp(value: unknown): string | null {
   if (typeof value === 'string') {
+    const m = ISO_TIMESTAMP_RE.exec(value);
+    if (!m) {
+      return null;
+    }
+    const year = Number.parseInt(m[1]!, 10);
+    const month = Number.parseInt(m[2]!, 10);
+    const day = Number.parseInt(m[3]!, 10);
+    const checkDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      checkDate.getUTCFullYear() !== year ||
+      checkDate.getUTCMonth() !== month - 1 ||
+      checkDate.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    if (m[4] !== undefined) {
+      const hour = Number.parseInt(m[4], 10);
+      const minute = Number.parseInt(m[5]!, 10);
+      const second = m[6] !== undefined ? Number.parseInt(m[6], 10) : 0;
+      if (hour > 23 || minute > 59 || second > 59) {
+        return null;
+      }
+    }
     const ms = Date.parse(value);
     if (Number.isFinite(ms)) {
       return new Date(ms).toISOString();
@@ -145,11 +190,35 @@ function parseTimestamp(value: unknown): string | null {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e12 ? value * 1000 : value;
     if (Number.isFinite(ms) && Math.abs(ms) <= 8.64e15) {
-      return new Date(ms).toISOString();
+      const date = new Date(ms);
+      const utcYear = date.getUTCFullYear();
+      if (utcYear >= 2000 && utcYear <= 2100) {
+        return date.toISOString();
+      }
     }
     return null;
   }
   return null;
+}
+
+function lookupModelPricing(model: string): TokenPricing | undefined {
+  let key = model.toLowerCase();
+  const exact = CODEX_MODEL_PRICING[key];
+  if (exact) {
+    return exact;
+  }
+  // Only strip dated or -codex/-preview suffixes so variants like o3-mini stay distinct from o3.
+  while (true) {
+    const stripped = key.replace(MODEL_SUFFIX_STRIP_RE, '');
+    if (stripped === key) {
+      return undefined;
+    }
+    key = stripped;
+    const match = CODEX_MODEL_PRICING[key];
+    if (match) {
+      return match;
+    }
+  }
 }
 
 function estimateCodexCost(
@@ -161,12 +230,15 @@ function estimateCodexCost(
   if (!model) {
     return null;
   }
-  const rate = CODEX_MODEL_PRICING[model.toLowerCase()];
+  const rate = lookupModelPricing(model);
   if (!rate) {
     return null;
   }
-  const billableIn = Math.max(0, tokensIn - tokensCachedIn);
-  return (billableIn * rate.in + tokensCachedIn * rate.cachedIn + tokensOut * rate.out) / 1_000_000;
+  const effectiveCachedIn = Math.min(tokensIn, tokensCachedIn);
+  const billableIn = Math.max(0, tokensIn - effectiveCachedIn);
+  const cost =
+    (billableIn * rate.in + effectiveCachedIn * rate.cachedIn + tokensOut * rate.out) / 1_000_000;
+  return Number.isFinite(cost) ? cost : null;
 }
 
 function readTokenCounts(obj: Record<string, unknown>): TokenCounts {
@@ -178,18 +250,64 @@ function readTokenCounts(obj: Record<string, unknown>): TokenCounts {
   };
 }
 
+function isSameTokenCounts(a: TokenCounts, b: TokenCounts): boolean {
+  return (
+    a.tokensIn === b.tokensIn &&
+    a.tokensCachedIn === b.tokensCachedIn &&
+    a.tokensOut === b.tokensOut &&
+    a.tokensReasoning === b.tokensReasoning
+  );
+}
+
+function isTokenCountsGte(a: TokenCounts, b: TokenCounts): boolean {
+  return (
+    a.tokensIn >= b.tokensIn &&
+    a.tokensCachedIn >= b.tokensCachedIn &&
+    a.tokensOut >= b.tokensOut &&
+    a.tokensReasoning >= b.tokensReasoning
+  );
+}
+
+function lastWhitespaceIndex(text: string): number {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32 || ch === 10 || ch === 13 || ch === 9) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function redactPayloadExcerpt(value: unknown): string {
   const raw = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  if (raw.length > PAYLOAD_REDACT_WINDOW && !raw.includes('-----BEGIN ')) {
+    let cut = PAYLOAD_REDACT_WINDOW;
+    const lastCode = raw.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+    return redactSecrets(raw.slice(0, cut), EXCERPT_MAX_CHARS).text;
+  }
   return redactSecrets(raw, EXCERPT_MAX_CHARS).text;
 }
 
-async function readBoundedExcerpt(absPath: string, maxBytes = EXCERPT_READ_BYTES): Promise<string> {
+async function readBoundedExcerpt(
+  absPath: string,
+  maxBytes = EXCERPT_READ_BYTES,
+  signal?: AbortSignal,
+): Promise<string> {
+  const readLimit = maxBytes + EXCERPT_READ_OVERLAP_BYTES;
   const chunks: Buffer[] = [];
   let collected = 0;
-  const stream = fs.createReadStream(absPath, { start: 0, end: maxBytes - 1 });
+  const stream = await openRegularFileReadStream(absPath, {
+    start: 0,
+    end: readLimit - 1,
+    ...(signal !== undefined ? { signal } : {}),
+  });
   for await (const rawChunk of stream) {
+    signal?.throwIfAborted();
     const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-    const remaining = maxBytes - collected;
+    const remaining = readLimit - collected;
     if (remaining <= 0) {
       break;
     }
@@ -202,7 +320,15 @@ async function readBoundedExcerpt(absPath: string, maxBytes = EXCERPT_READ_BYTES
       break;
     }
   }
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const combined = Buffer.concat(chunks);
+  const wasTruncated = combined.length >= readLimit;
+  let raw = trimIncompleteUtf8Tail(combined).toString('utf8');
+  if (wasTruncated) {
+    const wsIdx = lastWhitespaceIndex(raw);
+    if (wsIdx >= 0) {
+      raw = raw.slice(0, wsIdx);
+    }
+  }
   return redactSecrets(raw, EXCERPT_MAX_CHARS).text;
 }
 
@@ -217,6 +343,12 @@ function makeEmptyBundle(): ExtractedFileBundle {
   };
 }
 
+function isSafeExitCode(val: unknown): val is number {
+  return (
+    typeof val === 'number' && Number.isSafeInteger(val) && Math.abs(val) <= MAX_SAFE_EXIT_CODE
+  );
+}
+
 function parseExitStatus(payload: Record<string, unknown>): {
   exitStatus: number;
   isError: boolean;
@@ -225,15 +357,36 @@ function parseExitStatus(payload: Record<string, unknown>): {
   const outputStr =
     typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput ?? '');
 
-  if (typeof payload.exit_code === 'number' && Number.isFinite(payload.exit_code)) {
+  if (isSafeExitCode(payload.exit_code)) {
     const exitStatus = Math.trunc(payload.exit_code);
     return { exitStatus, isError: exitStatus !== 0 || payload.is_error === true };
   }
 
+  const metadataExit = asRecord(payload.metadata)?.exit_code;
+  if (isSafeExitCode(metadataExit)) {
+    const exitStatus = Math.trunc(metadataExit);
+    return { exitStatus, isError: exitStatus !== 0 || payload.is_error === true };
+  }
+
+  if (typeof rawOutput === 'string' && rawOutput.trimStart().startsWith('{')) {
+    try {
+      const parsedOut = asRecord(JSON.parse(rawOutput));
+      const nestedExit = asRecord(parsedOut?.metadata)?.exit_code;
+      if (isSafeExitCode(nestedExit)) {
+        const exitStatus = Math.trunc(nestedExit);
+        return { exitStatus, isError: exitStatus !== 0 || payload.is_error === true };
+      }
+    } catch {
+      // ignore non-JSON output starting with '{'
+    }
+  }
+
   const match = EXIT_CODE_RE.exec(outputStr);
   if (match?.[1] !== undefined) {
-    const exitStatus = Number.parseInt(match[1], 10);
-    return { exitStatus, isError: exitStatus !== 0 || payload.is_error === true };
+    const parsedInt = Number.parseInt(match[1], 10);
+    if (isSafeExitCode(parsedInt)) {
+      return { exitStatus: parsedInt, isError: parsedInt !== 0 || payload.is_error === true };
+    }
   }
 
   if (payload.is_error === true || outputStr.trimStart().startsWith('Error:')) {
@@ -261,10 +414,43 @@ async function exists(targetPath: string, requireDirectory = false): Promise<boo
     return requireDirectory ? st.isDirectory() : true;
   } catch (err) {
     const code = err instanceof Error && 'code' in err ? err.code : undefined;
-    if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+    if (
+      code === 'ENOENT' ||
+      code === 'EACCES' ||
+      code === 'EPERM' ||
+      code === 'ENOTDIR' ||
+      code === 'ELOOP' ||
+      code === 'ENAMETOOLONG' ||
+      code === 'EIO' ||
+      code === 'ESTALE'
+    ) {
       return false;
     }
     throw err;
+  }
+}
+
+async function hasCodexConfigIndicator(configPath: string): Promise<boolean> {
+  try {
+    const stream = await openRegularFileReadStream(configPath, {
+      start: 0,
+      end: EXCERPT_READ_BYTES - 1,
+    });
+    const chunks: Buffer[] = [];
+    let collected = 0;
+    for await (const rawChunk of stream) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      const remaining = EXCERPT_READ_BYTES - collected;
+      if (remaining <= 0) {
+        break;
+      }
+      chunks.push(buf.length <= remaining ? buf : buf.subarray(0, remaining));
+      collected += Math.min(buf.length, remaining);
+    }
+    const text = trimIncompleteUtf8Tail(Buffer.concat(chunks)).toString('utf8');
+    return CODEX_CONFIG_INDICATOR_RE.test(text);
+  } catch {
+    return false;
   }
 }
 
@@ -281,13 +467,14 @@ export class CodexAdapter implements ProviderAdapter {
     if (path.basename(resolved) === '.codex') {
       return true;
     }
-    if (await exists(path.join(resolved, 'config.toml'))) {
+    if (await exists(path.join(resolved, 'sessions'), true)) {
       return true;
     }
     if (await exists(path.join(resolved, 'history.jsonl'))) {
       return true;
     }
-    if (await exists(path.join(resolved, 'sessions'), true)) {
+    const configPath = path.join(resolved, 'config.toml');
+    if ((await exists(configPath)) && (await hasCodexConfigIndicator(configPath))) {
       return true;
     }
     return false;
@@ -336,7 +523,7 @@ export class CodexAdapter implements ProviderAdapter {
           };
           return;
         }
-        const fileExcerpt = await readBoundedExcerpt(file.absPath);
+        const fileExcerpt = await readBoundedExcerpt(file.absPath, EXCERPT_READ_BYTES, file.signal);
         yield {
           ...makeEmptyBundle(),
           fileExcerpt,
@@ -392,7 +579,10 @@ export class CodexAdapter implements ProviderAdapter {
       }
     };
 
-    for await (const line of streamJsonlLines(file.absPath)) {
+    for await (const line of streamJsonlLines(
+      file.absPath,
+      file.signal !== undefined ? { signal: file.signal } : undefined,
+    )) {
       if (line.error || !line.parsed) {
         pushWarning(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
         continue;
@@ -400,13 +590,14 @@ export class CodexAdapter implements ProviderAdapter {
 
       const obj = line.parsed;
       const timestamp = parseTimestamp(obj.ts ?? obj.timestamp) ?? fallbackTs;
-      const sessionId = asNonEmptyString(obj.session_id ?? obj.sessionId);
+      const sessionId = capString(asNonEmptyString(obj.session_id ?? obj.sessionId), MAX_FIELD_LEN);
       const text = obj.text ?? obj.prompt ?? obj;
       const payloadExcerpt = redactPayloadExcerpt(text);
 
       events.push({
         fileId: file.fileId,
         sessionId,
+        rawSessionId: sessionId,
         ordinal,
         timestamp,
         type: 'prompt_history',
@@ -437,7 +628,8 @@ export class CodexAdapter implements ProviderAdapter {
   private async *parseRollout(file: AdapterFileInput): AsyncGenerator<ExtractedFileBundle> {
     const normalizedRel = normalizeRelPath(file.relPath);
     const filenameMatch = ROLLOUT_SESSION_ID_RE.exec(normalizedRel);
-    let sessionId = filenameMatch?.[1] ?? sha256Prefix16(normalizedRel);
+    let sessionId =
+      capString(filenameMatch?.[1] ?? null, MAX_FIELD_LEN) ?? sha256Prefix16(normalizedRel);
     let sessionIdLocked = false;
     let workspaceId: string | null = null;
     let model: string | null = null;
@@ -449,22 +641,26 @@ export class CodexAdapter implements ProviderAdapter {
     let endedAt: string | null = null;
 
     const emittedWorkspaceIds = new Set<string>();
+    let workspaceOverflowWarned = false;
     const pendingCalls = new Map<string, PendingToolCall>();
-    let lastCompletedToolCall: { toolName: string; isError: boolean } | null = null;
+    const lastFailureByTool = new Map<string, { endedAtMs: number | null }>();
     let prevTotalUsage: TokenCounts = {
       tokensIn: 0,
       tokensCachedIn: 0,
       tokensOut: 0,
       tokensReasoning: 0,
     };
+    let emittedUsageCount = 0;
 
+    let linesSeen = 0;
     let errorCount = 0;
     let unresolvedError = false;
+    let sawTurnAborted = false;
     let sawTaskComplete = false;
     let sawUserMessage = false;
     let sawToolCall = false;
     let sawTruncatedFinalLine = false;
-    let lastLineWasOversized = false;
+    let evictedUnmatchedCount = 0;
     let lastResponseItemType: string | null = null;
     let lastResponseItemRole: string | null = null;
 
@@ -488,13 +684,21 @@ export class CodexAdapter implements ProviderAdapter {
     };
 
     const recordWorkspace = (rawCwd: string): void => {
-      const cwd = normalizeCwd(rawCwd);
+      const cappedRaw = capString(rawCwd, MAX_CWD_LEN) ?? rawCwd;
+      const cwd = normalizeCwd(cappedRaw);
       const id = sha256Prefix16(`codex:${cwd}`);
-      workspaceId = id;
       if (!emittedWorkspaceIds.has(id)) {
+        if (emittedWorkspaceIds.size >= MAX_WORKSPACES) {
+          if (!workspaceOverflowWarned) {
+            workspaceOverflowWarned = true;
+            pushWarning(`workspace cap (${MAX_WORKSPACES}) exceeded; additional workspaces skipped`);
+          }
+          return;
+        }
         emittedWorkspaceIds.add(id);
         workspaces.push({ id, path: cwd, providerId: this.id });
       }
+      workspaceId = id;
     };
 
     const pushEvent = (type: EventType, timestamp: string, payloadExcerpt: string): void => {
@@ -510,16 +714,20 @@ export class CodexAdapter implements ProviderAdapter {
       ordinal += 1;
     };
 
-    for await (const line of streamJsonlLines(file.absPath)) {
+    for await (const line of streamJsonlLines(
+      file.absPath,
+      file.signal !== undefined ? { signal: file.signal } : undefined,
+    )) {
+      linesSeen += 1;
       if (line.error || !line.parsed) {
-        lastLineWasOversized = line.error === 'line_exceeds_max_bytes';
         if (line.error === 'truncated_json') {
+          sawTruncatedFinalLine = true;
+        } else if (line.error === 'line_exceeds_max_bytes' && line.isEof === true) {
           sawTruncatedFinalLine = true;
         }
         pushWarning(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
         continue;
       }
-      lastLineWasOversized = false;
 
       const rec = line.parsed;
       const lineTs = parseTimestamp(rec.timestamp);
@@ -537,7 +745,7 @@ export class CodexAdapter implements ProviderAdapter {
       const payload = asRecord(rec.payload) ?? {};
 
       if (recType === 'session_meta') {
-        const metaId = asNonEmptyString(payload.id);
+        const metaId = capString(asNonEmptyString(payload.id), MAX_FIELD_LEN);
         if (metaId) {
           if (!sessionIdLocked) {
             sessionId = metaId;
@@ -551,19 +759,19 @@ export class CodexAdapter implements ProviderAdapter {
         if (cwd) {
           recordWorkspace(cwd);
         }
-        const metaModel = asNonEmptyString(payload.model);
+        const metaModel = capString(asNonEmptyString(payload.model), MAX_FIELD_LEN);
         if (metaModel && !model) {
           model = metaModel;
         }
-        cliVersion = asNonEmptyString(payload.cli_version) ?? cliVersion;
-        originator = asNonEmptyString(payload.originator) ?? originator;
+        cliVersion = capString(asNonEmptyString(payload.cli_version), MAX_FIELD_LEN) ?? cliVersion;
+        originator = capString(asNonEmptyString(payload.originator), MAX_FIELD_LEN) ?? originator;
         pushEvent('session_meta', eventTs, redactPayloadExcerpt(payload));
       } else if (recType === 'turn_context') {
         const cwd = asNonEmptyString(payload.cwd);
         if (cwd) {
           recordWorkspace(cwd);
         }
-        const turnModel = asNonEmptyString(payload.model);
+        const turnModel = capString(asNonEmptyString(payload.model), MAX_FIELD_LEN);
         if (turnModel) {
           model = turnModel;
         }
@@ -578,6 +786,7 @@ export class CodexAdapter implements ProviderAdapter {
           if (role === 'user') {
             sawUserMessage = true;
             sawTaskComplete = false;
+            sawTurnAborted = false;
           } else if (role === 'assistant') {
             unresolvedError = false;
           }
@@ -589,14 +798,33 @@ export class CodexAdapter implements ProviderAdapter {
           lastResponseItemRole = null;
           sawToolCall = true;
           sawTaskComplete = false;
-          const callId = asNonEmptyString(payload.call_id);
-          const toolName = asNonEmptyString(payload.name) ?? 'unknown';
+          const callId = capString(asNonEmptyString(payload.call_id), MAX_FIELD_LEN);
+          const toolName = capString(asNonEmptyString(payload.name), MAX_FIELD_LEN) ?? 'unknown';
           const key = callId ?? `unkeyed:${ordinal}`;
-          if (pendingCalls.size >= MAX_PENDING_CALLS && !pendingCalls.has(key)) {
+          if (callId && pendingCalls.has(key)) {
+            const duplicate = pendingCalls.get(key)!;
+            pendingCalls.delete(key);
+            evictedUnmatchedCount += 1;
+            sessionIdLocked = true;
+            toolCalls.push({
+              fileId: file.fileId,
+              eventId: null,
+              sessionId,
+              callId: duplicate.callId,
+              toolName: duplicate.toolName,
+              startedAt: duplicate.startedAt,
+              endedAt: null,
+              durationMs: null,
+              exitStatus: null,
+              isError: false,
+              isRetry: false,
+            });
+          } else if (pendingCalls.size >= MAX_PENDING_CALLS && !pendingCalls.has(key)) {
             const oldestKey = pendingCalls.keys().next().value;
             if (oldestKey !== undefined) {
               const evicted = pendingCalls.get(oldestKey)!;
               pendingCalls.delete(oldestKey);
+              evictedUnmatchedCount += 1;
               sessionIdLocked = true;
               toolCalls.push({
                 fileId: file.fileId,
@@ -636,22 +864,34 @@ export class CodexAdapter implements ProviderAdapter {
           itemType === 'custom_tool_call_output'
         ) {
           lastResponseItemRole = null;
-          const callId = asNonEmptyString(payload.call_id);
+          const callId = capString(asNonEmptyString(payload.call_id), MAX_FIELD_LEN);
           const pending = callId ? pendingCalls.get(callId) : undefined;
           if (callId && pending) {
             pendingCalls.delete(callId);
           }
 
-          const toolName = pending?.toolName ?? asNonEmptyString(payload.name) ?? 'unknown';
+          const toolName =
+            pending?.toolName ?? capString(asNonEmptyString(payload.name), MAX_FIELD_LEN) ?? 'unknown';
           const callStartedAt = pending?.startedAt ?? null;
           const callEndedAt = lineTs;
           const durationMs = computeDurationMs(callStartedAt, callEndedAt);
           const { exitStatus, isError } = parseExitStatus(payload);
+
+          const prevFailure = lastFailureByTool.get(toolName);
+          const startMs = callStartedAt ? Date.parse(callStartedAt) : NaN;
           const isRetry =
-            lastCompletedToolCall !== null &&
-            lastCompletedToolCall.isError &&
-            lastCompletedToolCall.toolName === toolName;
-          lastCompletedToolCall = { toolName, isError };
+            prevFailure !== undefined &&
+            (!Number.isFinite(startMs) ||
+              prevFailure.endedAtMs === null ||
+              startMs >= prevFailure.endedAtMs);
+          if (isError) {
+            const endMs = callEndedAt ? Date.parse(callEndedAt) : NaN;
+            lastFailureByTool.set(toolName, {
+              endedAtMs: Number.isFinite(endMs) ? endMs : null,
+            });
+          } else {
+            lastFailureByTool.delete(toolName);
+          }
 
           sessionIdLocked = true;
           toolCalls.push({
@@ -681,22 +921,44 @@ export class CodexAdapter implements ProviderAdapter {
           const totalUsageObj = info ? asRecord(info.total_token_usage) : null;
 
           let delta: TokenCounts | null = null;
-          if (lastUsageObj) {
-            delta = readTokenCounts(lastUsageObj);
-            if (totalUsageObj) {
-              prevTotalUsage = readTokenCounts(totalUsageObj);
+          if (lastUsageObj && totalUsageObj) {
+            const total = readTokenCounts(totalUsageObj);
+            if (emittedUsageCount > 0 && isSameTokenCounts(total, prevTotalUsage)) {
+              delta = null;
+            } else if (emittedUsageCount > 0 && isTokenCountsGte(total, prevTotalUsage)) {
+              delta = {
+                tokensIn: total.tokensIn - prevTotalUsage.tokensIn,
+                tokensCachedIn: total.tokensCachedIn - prevTotalUsage.tokensCachedIn,
+                tokensOut: total.tokensOut - prevTotalUsage.tokensOut,
+                tokensReasoning: total.tokensReasoning - prevTotalUsage.tokensReasoning,
+              };
+            } else {
+              delta = readTokenCounts(lastUsageObj);
             }
+            prevTotalUsage = total;
+          } else if (lastUsageObj) {
+            delta = readTokenCounts(lastUsageObj);
+            prevTotalUsage = {
+              tokensIn: prevTotalUsage.tokensIn + delta.tokensIn,
+              tokensCachedIn: prevTotalUsage.tokensCachedIn + delta.tokensCachedIn,
+              tokensOut: prevTotalUsage.tokensOut + delta.tokensOut,
+              tokensReasoning: prevTotalUsage.tokensReasoning + delta.tokensReasoning,
+            };
           } else if (totalUsageObj) {
             const total = readTokenCounts(totalUsageObj);
-            delta = {
-              tokensIn: Math.max(0, total.tokensIn - prevTotalUsage.tokensIn),
-              tokensCachedIn: Math.max(0, total.tokensCachedIn - prevTotalUsage.tokensCachedIn),
-              tokensOut: Math.max(0, total.tokensOut - prevTotalUsage.tokensOut),
-              tokensReasoning: Math.max(
-                0,
-                total.tokensReasoning - prevTotalUsage.tokensReasoning,
-              ),
-            };
+            if (emittedUsageCount > 0 && isSameTokenCounts(total, prevTotalUsage)) {
+              delta = null;
+            } else {
+              delta = {
+                tokensIn: Math.max(0, total.tokensIn - prevTotalUsage.tokensIn),
+                tokensCachedIn: Math.max(0, total.tokensCachedIn - prevTotalUsage.tokensCachedIn),
+                tokensOut: Math.max(0, total.tokensOut - prevTotalUsage.tokensOut),
+                tokensReasoning: Math.max(
+                  0,
+                  total.tokensReasoning - prevTotalUsage.tokensReasoning,
+                ),
+              };
+            }
             prevTotalUsage = total;
           }
 
@@ -720,25 +982,41 @@ export class CodexAdapter implements ProviderAdapter {
               costUsd,
               costIsEstimated: true,
             });
+            emittedUsageCount += 1;
           }
           pushEvent('token_count', eventTs, redactPayloadExcerpt(info ?? payload));
-        } else if (msgType === 'error' || msgType === 'turn_aborted') {
+        } else if (msgType === 'error') {
+          lastResponseItemType = null;
+          lastResponseItemRole = null;
           errorCount += 1;
           unresolvedError = true;
           pushEvent('error', eventTs, redactPayloadExcerpt(payload.message ?? payload));
+        } else if (msgType === 'turn_aborted') {
+          lastResponseItemType = null;
+          lastResponseItemRole = null;
+          sawTurnAborted = true;
+          pushEvent('error', eventTs, redactPayloadExcerpt(payload.message ?? payload));
         } else if (msgType === 'task_complete') {
           sawTaskComplete = true;
+          sawTurnAborted = false;
           unresolvedError = false;
           pushEvent('message', eventTs, redactPayloadExcerpt(payload.last_agent_message ?? payload));
         } else if (msgType === 'task_started') {
+          lastResponseItemType = null;
+          lastResponseItemRole = null;
           sawTaskComplete = false;
+          sawTurnAborted = false;
           pushEvent('turn_context', eventTs, redactPayloadExcerpt(payload));
         } else if (msgType === 'agent_reasoning') {
+          lastResponseItemType = null;
+          lastResponseItemRole = null;
           pushEvent('reasoning', eventTs, redactPayloadExcerpt(payload.text ?? payload));
         } else {
           pushEvent('message', eventTs, redactPayloadExcerpt(payload.message ?? payload));
         }
       } else if (recType === 'compacted') {
+        lastResponseItemType = null;
+        lastResponseItemRole = null;
         pushEvent('compacted', eventTs, redactPayloadExcerpt(payload));
       } else {
         pushEvent('message', eventTs, redactPayloadExcerpt(rec));
@@ -765,14 +1043,16 @@ export class CodexAdapter implements ProviderAdapter {
       }
     }
 
-    if (lastLineWasOversized) {
-      sawTruncatedFinalLine = true;
+    if (linesSeen === 0) {
+      return;
     }
 
-    const unmatchedCount = pendingCalls.size;
+    const unmatchedCount = pendingCalls.size + evictedUnmatchedCount;
     let outcome: SessionOutcome;
     if (errorCount >= 1 && unresolvedError) {
       outcome = 'failed';
+    } else if (sawTurnAborted) {
+      outcome = 'abandoned';
     } else if (
       (sawTaskComplete ||
         (lastResponseItemType === 'message' && lastResponseItemRole === 'assistant')) &&

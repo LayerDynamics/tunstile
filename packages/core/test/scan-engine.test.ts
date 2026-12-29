@@ -874,4 +874,273 @@ describe('scanner/ScanOrchestrator', () => {
     expect(bumped.filesSkipped).toBe(0);
     expect(parseCount).toBe(2);
   });
+
+  it('remaps multi-chunk (>500-event) duplicate session_id immediately in chunk 1', async () => {
+    const rootA = makeTempRoot(false);
+    const rootB = makeTempRoot(false);
+    fs.writeFileSync(path.join(rootA, 'a.jsonl'), 'a\n', 'utf8');
+    fs.writeFileSync(path.join(rootB, 'b.jsonl'), 'b\n', 'utf8');
+
+    const dupMultiAdapter: ProviderAdapter = {
+      id: 'dup-multi',
+      name: 'Dup Multi',
+      folderSignature: '.dupmulti',
+      schemaVersion: '1.0.0',
+      async detect() {
+        return true;
+      },
+      classify() {
+        return 'sessions';
+      },
+      canParse() {
+        return true;
+      },
+      async *parse(file: AdapterFileInput): AsyncGenerator<ExtractedFileBundle> {
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: Array.from({ length: 500 }, (_, i) => ({
+            fileId: file.fileId,
+            sessionId: 'dup-big',
+            ordinal: i,
+            timestamp: '2026-12-28T10:00:00.000Z',
+            type: 'message',
+            payloadExcerpt: `${file.relPath}:${i}`,
+          })),
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+        };
+        yield {
+          workspaces: [],
+          sessions: [
+            {
+              id: 'dup-big',
+              fileId: file.fileId,
+              rootId: file.rootId,
+              providerId: 'dup-multi',
+              workspaceId: null,
+              startedAt: '2026-12-28T10:00:00.000Z',
+              endedAt: '2026-12-28T10:01:00.000Z',
+              durationMs: 60000,
+              outcome: 'completed',
+              model: 'gpt-5.4',
+              cliVersion: '1.0',
+              originator: 'test',
+            },
+          ],
+          events: [
+            {
+              fileId: file.fileId,
+              sessionId: 'dup-big',
+              ordinal: 500,
+              timestamp: '2026-12-28T10:01:00.000Z',
+              type: 'message',
+              payloadExcerpt: `${file.relPath}:500`,
+            },
+          ],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+        };
+      },
+    };
+
+    const registry = new AdapterRegistry();
+    registry.register(dupMultiAdapter);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, registry);
+
+    await orchestrator.scanRoot(rootA);
+    await orchestrator.scanRoot(rootB);
+
+    const db = store.getRawDb();
+    const sessions = db.prepare('SELECT id FROM sessions ORDER BY file_id ASC').pluck().all() as string[];
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]).toBe('dup-big');
+    expect(sessions[1]).toMatch(/^dup-big#f\d+$/);
+    expect(db.prepare('SELECT COUNT(*) FROM events WHERE session_id = ?').pluck().get('dup-big')).toBe(501);
+    expect(db.prepare('SELECT COUNT(*) FROM events WHERE session_id = ?').pluck().get(sessions[1])).toBe(501);
+  });
+
+  it('preserves and relinks history.jsonl prompt_history when rollouts are deleted, reparsed, or added after history.jsonl', async () => {
+    const rootDir = makeTempRoot(false);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, makeRegistry());
+
+    const histPath = path.join(rootDir, 'history.jsonl');
+    fs.writeFileSync(
+      histPath,
+      JSON.stringify({ session_id: 'later-sess', ts: 1735469000, text: 'hello before rollout' }) + '\n',
+    );
+    const rolloutDir = path.join(rootDir, 'sessions/2026/12/28');
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    const rolloutPath = path.join(rolloutDir, 'rollout-2026-12-28T10-00-00-later-sess.jsonl');
+
+    // Initial scan creates root and indexes history.jsonl with session_id=NULL, raw_session_id='later-sess'
+    await orchestrator.scanRoot(rootDir);
+    const root = store.getRootByPath(fs.realpathSync(rootDir))!;
+    const db = store.getRawDb();
+    expect(
+      db.prepare("SELECT session_id, raw_session_id FROM events WHERE type = 'prompt_history'").get(),
+    ).toEqual({ session_id: null, raw_session_id: 'later-sess' });
+
+    // Adding rollout via scanSingleFile relinks history.jsonl automatically
+    fs.writeFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({ timestamp: '2026-12-28T10:00:00.000Z', type: 'session_meta', payload: { id: 'later-sess', cwd: '/r' } }),
+        JSON.stringify({ timestamp: '2026-12-28T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_complete' } }),
+      ].join('\n') + '\n',
+    );
+    expect(await orchestrator.scanSingleFile(root.id, rootDir, rolloutPath)).toBe('parsed');
+    expect(
+      db.prepare("SELECT session_id, raw_session_id FROM events WHERE type = 'prompt_history'").get(),
+    ).toEqual({ session_id: 'later-sess', raw_session_id: 'later-sess' });
+
+    // Deleting rollout preserves prompt_history (SET NULL) instead of cascading deletion
+    fs.rmSync(rolloutPath);
+    await orchestrator.scanRoot(rootDir);
+    expect(
+      db.prepare("SELECT session_id, raw_session_id FROM events WHERE type = 'prompt_history'").get(),
+    ).toEqual({ session_id: null, raw_session_id: 'later-sess' });
+  });
+
+  it('marks file failed/scan_in_progress during parse, rejects relPath .., invalidates snapshots on abort, and tolerates throwing onProgress', async () => {
+    const rootDir = makeTempRoot(false);
+    const filePath = path.join(rootDir, 'mid.log');
+    fs.writeFileSync(filePath, 'hello\n', 'utf8');
+
+    let midStatus: { parseStatus: string; parseError: string | null } | undefined;
+    const store = openStore();
+    const probeAdapter: ProviderAdapter = {
+      id: 'probe',
+      name: 'Probe',
+      folderSignature: 'mid.log',
+      schemaVersion: '1.0.0',
+      async detect(p) {
+        return fs.existsSync(path.join(p, 'mid.log'));
+      },
+      classify() {
+        return 'logs';
+      },
+      canParse(rel) {
+        return rel === 'mid.log';
+      },
+      async *parse() {
+        midStatus = store
+          .getRawDb()
+          .prepare('SELECT parse_status AS parseStatus, parse_error AS parseError FROM files WHERE rel_path = ?')
+          .get('mid.log') as { parseStatus: string; parseError: string | null };
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          fileExcerpt: 'done',
+        };
+      },
+    };
+    const registry = new AdapterRegistry();
+    registry.register(probeAdapter);
+    const orchestrator = new ScanOrchestrator(store, registry);
+
+    const report = await orchestrator.scanRoot(rootDir, {
+      onProgress: () => {
+        throw new Error('UI callback crash');
+      },
+    });
+    expect(report.status).toBe('completed');
+    expect(midStatus).toEqual({ parseStatus: 'failed', parseError: 'scan_in_progress' });
+
+    const root = store.getRootByPath(fs.realpathSync(rootDir))!;
+    expect(await orchestrator.scanSingleFile(root.id, rootDir, path.dirname(rootDir))).toBe('skipped');
+
+    // Snapshot invalidated on abort when mutated is true
+    store.putSnapshot('snap-abort', 'overview', '{}', '{}');
+    const controller = new AbortController();
+    const abortingRegistry = new AdapterRegistry();
+    abortingRegistry.register({
+      ...probeAdapter,
+      async *parse() {
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          fileExcerpt: 'partial',
+        };
+        controller.abort();
+      },
+    });
+    const abortOrch = new ScanOrchestrator(store, abortingRegistry);
+    const aborted = await abortOrch.scanRoot(rootDir, { full: true, signal: controller.signal });
+    expect(aborted.status).toBe('cancelled');
+    expect(store.getSnapshot('snap-abort')).toBeNull();
+  });
+
+  it('does not insert a fake directory row on unreadable subdirectory and deduplicates sanitized warnings', async () => {
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) {
+      return;
+    }
+    const rootDir = makeTempRoot(false);
+    const locked = path.join(rootDir, 'locked');
+    fs.mkdirSync(locked);
+    fs.writeFileSync(path.join(locked, 'secret.txt'), 'hidden');
+    fs.chmodSync(locked, 0o000);
+    readOnlyDirs.push(locked);
+
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, makeRegistry());
+    await orchestrator.scanRoot(rootDir);
+    expect(
+      store.getRawDb().prepare("SELECT COUNT(*) FROM files WHERE rel_path = 'locked'").pluck().get(),
+    ).toBe(0);
+
+    // Warning sanitization happens before deduplication
+    const warnRoot = makeTempRoot(false);
+    fs.writeFileSync(path.join(warnRoot, 'w.log'), 'x\n');
+    const reg = new AdapterRegistry();
+    reg.register({
+      id: 'warn-dedup',
+      name: 'Warn Dedup',
+      folderSignature: 'w.log',
+      schemaVersion: '1.0.0',
+      async detect(p) {
+        return fs.existsSync(path.join(p, 'w.log'));
+      },
+      classify() {
+        return 'logs';
+      },
+      canParse() {
+        return true;
+      },
+      async *parse() {
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          warnings: [
+            'bad sk-proj-1111111111111111111111',
+            'bad sk-proj-2222222222222222222222',
+          ],
+        };
+      },
+    });
+    const warnOrch = new ScanOrchestrator(store, reg);
+    await warnOrch.scanRoot(warnRoot);
+    const parseErr = store
+      .getRawDb()
+      .prepare("SELECT parse_error FROM files WHERE rel_path = 'w.log'")
+      .pluck()
+      .get() as string;
+    expect(parseErr).toBe('bad [REDACTED:OPENAI_KEY]');
+  });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -7,6 +8,8 @@ import {
   walkRoot,
   hashFileStream,
   discoverAgentRoots,
+  normalizeRootPath,
+  openRegularFileReadStream,
   type WalkEntry,
 } from '../src/scanner/walker.js';
 
@@ -326,6 +329,60 @@ describe('scanner/walker', () => {
 
       const found = await discoverAgentRoots(parent);
       expect(found).toEqual([path.join(realParent, 'ok', '.codex')]);
+    });
+
+    it('respects AbortSignal during discovery', async () => {
+      const parent = makeTempDir();
+      fs.mkdirSync(path.join(parent, 'a', '.codex'), { recursive: true });
+      const controller = new AbortController();
+      controller.abort();
+      await expect(discoverAgentRoots(parent, { signal: controller.signal })).rejects.toThrow();
+    });
+  });
+
+  describe('Wave 2 hardening', () => {
+    it('skips symlinks escaping rootPath silently', async () => {
+      const root = makeTempDir('turnstile-root-');
+      const outside = makeTempDir('turnstile-outside-');
+      fs.writeFileSync(path.join(root, 'inside.txt'), 'ok');
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+      fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'escape-file.txt'));
+      fs.symlinkSync(outside, path.join(root, 'escape-dir'), 'dir');
+
+      const entries: WalkEntry[] = [];
+      for await (const entry of walkRoot(root)) {
+        entries.push(entry);
+      }
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.relPath).toBe('inside.txt');
+    });
+
+    it('rejects FIFO non-blockingly in openRegularFileReadStream and hashFileStream', async () => {
+      if (process.platform === 'win32') {
+        return;
+      }
+      const dir = makeTempDir();
+      const fifoPath = path.join(dir, 'test.fifo');
+      execFileSync('mkfifo', [fifoPath]);
+
+      await expect(openRegularFileReadStream(fifoPath)).rejects.toThrow(/Not a regular file/);
+      await expect(hashFileStream(fifoPath)).rejects.toThrow(/Not a regular file/);
+    });
+
+    it('aborts hashFileStream cleanly via AbortSignal', async () => {
+      const dir = makeTempDir();
+      const filePath = path.join(dir, 'big.bin');
+      fs.writeFileSync(filePath, crypto.randomBytes(128_000));
+      const controller = new AbortController();
+      controller.abort();
+      await expect(hashFileStream(filePath, 1024, { signal: controller.signal })).rejects.toThrow();
+    });
+
+    it('normalizeRootPath resolves missing children under symlinked ancestors', () => {
+      const dir = makeTempDir();
+      const realDir = fs.realpathSync(dir);
+      const missingChild = path.join(dir, 'deleted-dir', 'gone.jsonl');
+      expect(normalizeRootPath(missingChild)).toBe(path.join(realDir, 'deleted-dir', 'gone.jsonl'));
     });
   });
 });

@@ -11,6 +11,9 @@ export class AdapterRegistry {
   }
 
   register(adapter: ProviderAdapter): void {
+    if (adapter.id === this.fallback.id) {
+      throw new Error(`Cannot register adapter with reserved fallback id "${this.fallback.id}"`);
+    }
     const existingIdx = this.adapters.findIndex((a) => a.id === adapter.id);
     if (existingIdx >= 0) {
       this.adapters[existingIdx] = adapter;
@@ -21,8 +24,12 @@ export class AdapterRegistry {
 
   async detectProvider(rootPath: string): Promise<ProviderAdapter> {
     for (const adapter of this.adapters) {
-      if (await adapter.detect(rootPath)) {
-        return adapter;
+      try {
+        if (await adapter.detect(rootPath)) {
+          return adapter;
+        }
+      } catch {
+        // Isolate throwing adapter.detect() so subsequent adapters can still match.
       }
     }
     return this.fallback;
