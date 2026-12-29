@@ -19,6 +19,7 @@ import { streamJsonlLines } from './jsonl-stream.js';
 import type { AdapterFileInput, ProviderAdapter } from './types.js';
 
 const BATCH_SIZE = 500;
+const MAX_WARNINGS = 100;
 const EXCERPT_READ_BYTES = 4096;
 const EXCERPT_MAX_CHARS = 512;
 
@@ -373,11 +374,23 @@ export class CodexAdapter implements ProviderAdapter {
     const fallbackTs = new Date(file.mtimeMs).toISOString();
     let events: EventRecord[] = [];
     let warnings: string[] = [];
+    let emittedWarnings = 0;
+    let warningOverflowRecorded = false;
     let ordinal = 0;
+
+    const pushWarning = (msg: string): void => {
+      if (emittedWarnings < MAX_WARNINGS) {
+        warnings.push(msg);
+        emittedWarnings += 1;
+      } else if (!warningOverflowRecorded) {
+        warningOverflowRecorded = true;
+        warnings.push(`additional warnings suppressed (cap ${MAX_WARNINGS})`);
+      }
+    };
 
     for await (const line of streamJsonlLines(file.absPath)) {
       if (line.error || !line.parsed) {
-        warnings.push(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
+        pushWarning(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
         continue;
       }
 
@@ -421,6 +434,7 @@ export class CodexAdapter implements ProviderAdapter {
     const normalizedRel = normalizeRelPath(file.relPath);
     const filenameMatch = ROLLOUT_SESSION_ID_RE.exec(normalizedRel);
     let sessionId = filenameMatch?.[1] ?? sha256Prefix16(normalizedRel);
+    let sessionIdLocked = false;
     let workspaceId: string | null = null;
     let model: string | null = null;
     let cliVersion: string | null = null;
@@ -455,6 +469,18 @@ export class CodexAdapter implements ProviderAdapter {
     let toolCalls: ToolCallRecord[] = [];
     let usage: UsageRecord[] = [];
     let warnings: string[] = [];
+    let emittedWarnings = 0;
+    let warningOverflowRecorded = false;
+
+    const pushWarning = (msg: string): void => {
+      if (emittedWarnings < MAX_WARNINGS) {
+        warnings.push(msg);
+        emittedWarnings += 1;
+      } else if (!warningOverflowRecorded) {
+        warningOverflowRecorded = true;
+        warnings.push(`additional warnings suppressed (cap ${MAX_WARNINGS})`);
+      }
+    };
 
     const recordWorkspace = (rawCwd: string): void => {
       const cwd = normalizeCwd(rawCwd);
@@ -467,6 +493,7 @@ export class CodexAdapter implements ProviderAdapter {
     };
 
     const pushEvent = (type: EventType, timestamp: string, payloadExcerpt: string): void => {
+      sessionIdLocked = true;
       events.push({
         fileId: file.fileId,
         sessionId,
@@ -483,7 +510,7 @@ export class CodexAdapter implements ProviderAdapter {
         if (line.error === 'truncated_json') {
           sawTruncatedFinalLine = true;
         }
-        warnings.push(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
+        pushWarning(`line ${line.lineNumber}: ${line.error ?? 'invalid_line'}`);
         continue;
       }
 
@@ -505,7 +532,13 @@ export class CodexAdapter implements ProviderAdapter {
       if (recType === 'session_meta') {
         const metaId = asNonEmptyString(payload.id);
         if (metaId) {
-          sessionId = metaId;
+          if (!sessionIdLocked) {
+            sessionId = metaId;
+          } else if (metaId !== sessionId) {
+            pushWarning(
+              `line ${line.lineNumber}: ignored late session_meta.id "${metaId}" (locked to "${sessionId}")`,
+            );
+          }
         }
         const cwd = asNonEmptyString(payload.cwd);
         if (cwd) {
@@ -537,6 +570,7 @@ export class CodexAdapter implements ProviderAdapter {
           lastResponseItemRole = role;
           if (role === 'user') {
             sawUserMessage = true;
+            sawTaskComplete = false;
           } else if (role === 'assistant') {
             unresolvedError = false;
           }
@@ -547,6 +581,7 @@ export class CodexAdapter implements ProviderAdapter {
         } else if (itemType === 'function_call' || itemType === 'custom_tool_call') {
           lastResponseItemRole = null;
           sawToolCall = true;
+          sawTaskComplete = false;
           const callId = asNonEmptyString(payload.call_id);
           const toolName = asNonEmptyString(payload.name) ?? 'unknown';
           const key = callId ?? `unkeyed:${ordinal}`;
@@ -587,6 +622,7 @@ export class CodexAdapter implements ProviderAdapter {
             lastCompletedToolCall.toolName === toolName;
           lastCompletedToolCall = { toolName, isError };
 
+          sessionIdLocked = true;
           toolCalls.push({
             fileId: file.fileId,
             eventId: null,
@@ -640,6 +676,7 @@ export class CodexAdapter implements ProviderAdapter {
               delta.tokensCachedIn,
               delta.tokensOut,
             );
+            sessionIdLocked = true;
             usage.push({
               fileId: file.fileId,
               sessionId,
@@ -662,6 +699,9 @@ export class CodexAdapter implements ProviderAdapter {
           sawTaskComplete = true;
           unresolvedError = false;
           pushEvent('message', eventTs, redactPayloadExcerpt(payload.last_agent_message ?? payload));
+        } else if (msgType === 'task_started') {
+          sawTaskComplete = false;
+          pushEvent('turn_context', eventTs, redactPayloadExcerpt(payload));
         } else if (msgType === 'agent_reasoning') {
           pushEvent('reasoning', eventTs, redactPayloadExcerpt(payload.text ?? payload));
         } else {
@@ -699,11 +739,10 @@ export class CodexAdapter implements ProviderAdapter {
     if (errorCount >= 1 && unresolvedError) {
       outcome = 'failed';
     } else if (
-      sawTaskComplete ||
-      (lastResponseItemType === 'message' &&
-        lastResponseItemRole === 'assistant' &&
-        unmatchedCount === 0 &&
-        !sawTruncatedFinalLine)
+      (sawTaskComplete ||
+        (lastResponseItemType === 'message' && lastResponseItemRole === 'assistant')) &&
+      unmatchedCount === 0 &&
+      !sawTruncatedFinalLine
     ) {
       outcome = 'completed';
     } else if (

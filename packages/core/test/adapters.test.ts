@@ -431,4 +431,78 @@ describe('CodexAdapter', () => {
     expect(bundles[2]?.events).toHaveLength(50);
     expect(bundles[2]?.sessions).toHaveLength(1);
   });
+
+  it('marks multi-turn rollout abandoned when Turn 1 completes but Turn 2 leaves an unmatched tool call', async () => {
+    const dir = await makeTempDir();
+    const rel = 'sessions/2026/12/28/rollout-2026-12-28T16-00-00-multi1.jsonl';
+    await fsp.mkdir(path.join(dir, 'sessions/2026/12/28'), { recursive: true });
+    await fsp.writeFile(
+      path.join(dir, rel),
+      [
+        '{"timestamp":"2026-12-28T16:00:00.000Z","type":"session_meta","payload":{"id":"multi1","cwd":"/repos/gamma"}}',
+        '{"timestamp":"2026-12-28T16:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"turn 1"}}',
+        '{"timestamp":"2026-12-28T16:00:02.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"turn 1 done"}}',
+        '{"timestamp":"2026-12-28T16:00:03.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"turn 1 done"}}',
+        '{"timestamp":"2026-12-28T16:00:10.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"turn 2"}}',
+        '{"timestamp":"2026-12-28T16:00:11.000Z","type":"response_item","payload":{"type":"function_call","call_id":"dangling-2","name":"shell"}}',
+      ].join('\n') + '\n',
+    );
+    const file = await makeFileInput(dir, rel, 13);
+    const merged = mergeBundles(await collectBundles(adapter.parse(file)));
+
+    expect(merged.sessions[0]?.outcome).toBe('abandoned');
+    expect(merged.toolCalls).toHaveLength(1);
+    expect(merged.toolCalls[0]?.callId).toBe('dangling-2');
+    expect(merged.toolCalls[0]?.endedAt).toBeNull();
+  });
+
+  it('locks sessionId when a late session_meta arrives after earlier records', async () => {
+    const dir = await makeTempDir();
+    const rel = 'sessions/2026/12/28/rollout-2026-12-28T17-00-00-locked1.jsonl';
+    await fsp.mkdir(path.join(dir, 'sessions/2026/12/28'), { recursive: true });
+    await fsp.writeFile(
+      path.join(dir, rel),
+      [
+        '{"timestamp":"2026-12-28T17:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"early message"}}',
+        '{"timestamp":"2026-12-28T17:00:01.000Z","type":"session_meta","payload":{"id":"late-different-id","cwd":"/repos/gamma"}}',
+        '{"timestamp":"2026-12-28T17:00:02.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell"}}',
+        '{"timestamp":"2026-12-28T17:00:03.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Exit code: 0"}}',
+        '{"timestamp":"2026-12-28T17:00:04.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0}}}}',
+        '{"timestamp":"2026-12-28T17:00:05.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
+      ].join('\n') + '\n',
+    );
+    const file = await makeFileInput(dir, rel, 14);
+    const merged = mergeBundles(await collectBundles(adapter.parse(file)));
+
+    expect(merged.sessions[0]?.id).toBe('locked1');
+    expect(merged.events.every((e) => e.sessionId === 'locked1')).toBe(true);
+    expect(merged.toolCalls.every((t) => t.sessionId === 'locked1')).toBe(true);
+    expect(merged.usage.every((u) => u.sessionId === 'locked1')).toBe(true);
+    expect(merged.warnings?.some((w) => w.includes('late-different-id'))).toBe(true);
+  });
+
+  it('caps warnings on malformed-only rollout and history files to bound memory', async () => {
+    const dir = await makeTempDir();
+    const badLines = Array.from({ length: 250 }, (_, i) => `{malformed line ${i}`).join('\n') + '\n';
+
+    const rolloutRel = 'sessions/2026/12/28/rollout-2026-12-28T18-00-00-bad1.jsonl';
+    await fsp.mkdir(path.join(dir, 'sessions/2026/12/28'), { recursive: true });
+    await fsp.writeFile(path.join(dir, rolloutRel), badLines);
+    const rolloutFile = await makeFileInput(dir, rolloutRel, 15);
+    const rolloutMerged = mergeBundles(await collectBundles(adapter.parse(rolloutFile)));
+
+    expect(rolloutMerged.events).toHaveLength(0);
+    expect(rolloutMerged.sessions[0]?.outcome).toBe('unknown');
+    expect(rolloutMerged.warnings).toHaveLength(101);
+    expect(rolloutMerged.warnings?.[100]).toContain('suppressed');
+
+    const historyRel = 'history.jsonl';
+    await fsp.writeFile(path.join(dir, historyRel), badLines);
+    const historyFile = await makeFileInput(dir, historyRel, 16);
+    const historyMerged = mergeBundles(await collectBundles(adapter.parse(historyFile)));
+
+    expect(historyMerged.events).toHaveLength(0);
+    expect(historyMerged.warnings).toHaveLength(101);
+    expect(historyMerged.warnings?.[100]).toContain('suppressed');
+  });
 });
