@@ -19,7 +19,7 @@
 | 6 | M2 | SQL `MetricsEngine` & JSON/CSV exporter | Done | `0ba58db` | 119/119 core pass (`metrics` + `exporter`: 12/12), typecheck & build pass | Real golden fixture assertions, fan-out-free CTE SQL |
 | 7 | M3 | `@turnstile/cli` package | Done | `3901dcc` | 10/10 CLI pass, 119/119 core pass, typecheck & build pass | All 7 commands + exit codes 0/1/2 verified |
 | 8 | M3 | `@turnstile/desktop` Electron + React/Tailwind/SVG UI | Done | `61492f7`, `f6ce786` | 14/14 desktop pass, typecheck & build clean; 119/119 core pass | Fixed purge race, worker error/exit UI, `until` date filter |
-| 9 | M4 | Fuzzing & NFR stress benchmarks (FR-23, OQ-7) | Pending | — | — | — |
+| 9 | M4 | Fuzzing & NFR stress benchmarks (FR-23, OQ-7) | Done | `206a4d6` | Fuzz 1/1 (200 files), Bench 4/4 pass | OQ-7 resolved: pure Node meets all targets |
 | 10 | M4 | macOS arm64 packaging, README & E2E smoke check | Pending | — | — | — |
 
 ---
@@ -28,11 +28,11 @@
 
 | Metric | Target (SPEC §2.2 / FR-23) | Actual | Status |
 |--------|---------------------------|--------|--------|
-| Initial scan throughput (200 MB mixed) | `>= 50 MB/s` | TBD | Pending |
-| Peak RSS on 1.5 GB single rollout JSONL | `< 1024 MB` | TBD | Pending |
-| No-change incremental rescan (100k files) | `< 2000 ms` | TBD | Pending |
-| Dashboard query latency (p95, uncached) | `< 300 ms` | TBD | Pending |
-| Malformed-input fuzz test (200 files) | 0 throws, 0 source writes | TBD | Pending |
+| Initial scan throughput (200 MB mixed) | `>= 50 MB/s` | `81.44 MiB/s` (`209,715,202` bytes) | Pass |
+| Peak RSS on 1.5 GB single rollout JSONL | `< 1024 MB` | `302.42 MiB` (`1,610,612,721` bytes) | Pass |
+| No-change incremental rescan (100k files) | `< 2000 ms` | `1566.23 ms` (`100,000` skipped) | Pass |
+| Dashboard query latency (p95, uncached) | `< 300 ms` | `5.14 ms` (worst metric `5.33 ms`) | Pass |
+| Malformed-input fuzz test (200 files) | 0 throws, 0 source writes | 0 throws, SHA-256 intact (`217 ms`) | Pass |
 
 ---
 
@@ -44,4 +44,5 @@
 | 2026-12-29 | Custom SVG charts (Tailwind + plain CSS only) | Confirmed by user; satisfies SPEC §2.3/§3.2 | — |
 | 2026-12-29 | Explicit roots + recursive `.codex/` auto-discoverer | Confirmed by user (OQ-6) | — |
 | 2026-12-29 | `better-sqlite3` with WAL mode & `@electron/rebuild` | Confirmed by user | Re-plan to `node:sqlite` if ABI fails |
-| 2026-12-29 | Pin `better-sqlite3@^13.2.0` | `11.x` fails to compile on Node v26.13.1 V8 headers | Check Electron 35+ ABI in Task 8 |
+| 2026-12-29 | Pin `better-sqlite3@^13.2.0` | `11.x` fails to compile on Node v26.13.1 V8 headers | Check Electron 35+ ABI in Task 8/10 |
+| 2026-12-29 | OQ-7 resolved: stay pure Node.js | Benchmarks pass all NFR targets (`81.44 MiB/s`, `1566.23 ms` 100k rescan, `302.42 MiB` RSS) | Revisit only if real workloads exceed targets |
