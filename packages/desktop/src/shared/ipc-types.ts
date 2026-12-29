@@ -1,8 +1,9 @@
+import { METRIC_NAMES, type MetricName } from '@turnstile/core/metrics/names';
 import type {
+  AdapterCoverage,
   EvaluationSummary,
   ListParseFailuresFilters,
   ListSessionsFilters,
-  MetricName,
   OverviewSummary,
   ParseFailureItem,
   QueryFilters,
@@ -25,6 +26,7 @@ export const IPC_CHANNELS = {
   ROOTS_PURGE_ALL: 'turnstile:roots:purgeAll',
   SCAN_START: 'turnstile:scan:start',
   SCAN_CANCEL: 'turnstile:scan:cancel',
+  SCAN_STATE: 'turnstile:scan:state',
   SCAN_PROGRESS: 'turnstile:scan:progress',
   SCAN_COMPLETE: 'turnstile:scan:complete',
   WATCH_SET: 'turnstile:watch:set',
@@ -38,6 +40,11 @@ export const IPC_CHANNELS = {
   EXPORT_SAVE: 'turnstile:export:save',
 } as const;
 
+export interface ScanState {
+  isScanning: boolean;
+  watchEnabled: boolean;
+}
+
 export interface ScanStartOptions {
   rootId?: number;
   full?: boolean;
@@ -47,6 +54,7 @@ export interface ExportSaveOptions {
   format: 'json' | 'csv';
   metric?: MetricName;
   filters?: QueryFilters;
+  view?: 'byModel' | 'byDay';
 }
 
 export interface ExportSaveResult {
@@ -79,6 +87,7 @@ export interface TurnstileApi {
   scan: {
     start(options?: ScanStartOptions): Promise<void>;
     cancel(): Promise<void>;
+    getState(): Promise<ScanState>;
     onProgress(callback: (progress: ScanProgress) => void): () => void;
     onComplete(callback: (reports: ScanReport[]) => void): () => void;
   };
@@ -106,7 +115,10 @@ export interface TurnstileApi {
   };
 }
 
+export { METRIC_NAMES };
+
 export type {
+  AdapterCoverage,
   EvaluationSummary,
   ListParseFailuresFilters,
   ListSessionsFilters,

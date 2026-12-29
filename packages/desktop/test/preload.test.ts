@@ -36,8 +36,9 @@ const electronState = vi.hoisted(() => {
       return { exposedKey, exposedApi };
     },
     emit(channel: string, payload: unknown) {
+      const fakeEvent = { sender: { id: 1 }, senderFrame: { url: 'file:///app/index.html' } };
       for (const listener of listeners.get(channel) ?? []) {
-        listener({}, payload);
+        listener(fakeEvent, payload);
       }
     },
   };
@@ -57,10 +58,43 @@ describe('preload/window.turnstile bridge', () => {
     electronState.ipcRenderer.removeListener.mockClear();
   });
 
-  it('exposes the full TurnstileApi on window.turnstile', () => {
+  it('exposes only window.turnstile with the exact TurnstileApi surface', () => {
+    expect(electronState.contextBridge.exposeInMainWorld).toHaveBeenCalledTimes(1);
     const { exposedKey, exposedApi } = electronState.getExposed();
     expect(exposedKey).toBe('turnstile');
     expect(exposedApi).toBeTruthy();
+    expect(Object.keys(exposedApi!).sort()).toEqual([
+      'export',
+      'metrics',
+      'roots',
+      'scan',
+      'watch',
+    ]);
+    expect(Object.keys(exposedApi!.roots).sort()).toEqual([
+      'add',
+      'discover',
+      'list',
+      'pickFolder',
+      'purgeAll',
+      'remove',
+    ]);
+    expect(Object.keys(exposedApi!.scan).sort()).toEqual([
+      'cancel',
+      'getState',
+      'onComplete',
+      'onProgress',
+      'start',
+    ]);
+    expect(Object.keys(exposedApi!.watch).sort()).toEqual(['onUpdate', 'set']);
+    expect(Object.keys(exposedApi!.metrics).sort()).toEqual([
+      'evaluation',
+      'overview',
+      'parseFailures',
+      'sessionDetail',
+      'sessions',
+      'workspaces',
+    ]);
+    expect(Object.keys(exposedApi!.export).sort()).toEqual(['save']);
   });
 
   it('invokes the exact IPC channel for every request method', async () => {
@@ -103,6 +137,9 @@ describe('preload/window.turnstile bridge', () => {
     await api.scan.cancel();
     expect(electronState.ipcRenderer.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.SCAN_CANCEL);
 
+    await api.scan.getState();
+    expect(electronState.ipcRenderer.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.SCAN_STATE);
+
     await api.watch.set(true);
     expect(electronState.ipcRenderer.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.WATCH_SET, true);
 
@@ -143,14 +180,15 @@ describe('preload/window.turnstile bridge', () => {
       'codex',
     );
 
-    await api.export.save({ format: 'csv', metric: 'tool_calls' });
+    await api.export.save({ format: 'csv', metric: 'tool_calls', view: 'byDay' });
     expect(electronState.ipcRenderer.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.EXPORT_SAVE, {
       format: 'csv',
       metric: 'tool_calls',
+      view: 'byDay',
     });
   });
 
-  it('subscribes and cleanly unsubscribes push event listeners', () => {
+  it('subscribes, strips IpcRendererEvent, and cleanly unsubscribes push event listeners', () => {
     const api = electronState.getExposed().exposedApi!;
 
     const onProgress = vi.fn();
@@ -158,6 +196,7 @@ describe('preload/window.turnstile bridge', () => {
     const progressPayload = { rootId: 1, filesSeen: 3 };
     electronState.emit(IPC_CHANNELS.SCAN_PROGRESS, progressPayload);
     expect(onProgress).toHaveBeenCalledWith(progressPayload);
+    expect(onProgress.mock.calls[0]).toHaveLength(1);
     unsubProgress();
     electronState.emit(IPC_CHANNELS.SCAN_PROGRESS, progressPayload);
     expect(onProgress).toHaveBeenCalledTimes(1);
@@ -166,6 +205,7 @@ describe('preload/window.turnstile bridge', () => {
     const unsubComplete = api.scan.onComplete(onComplete);
     electronState.emit(IPC_CHANNELS.SCAN_COMPLETE, []);
     expect(onComplete).toHaveBeenCalledWith([]);
+    expect(onComplete.mock.calls[0]).toHaveLength(1);
     unsubComplete();
     electronState.emit(IPC_CHANNELS.SCAN_COMPLETE, []);
     expect(onComplete).toHaveBeenCalledTimes(1);
@@ -175,6 +215,7 @@ describe('preload/window.turnstile bridge', () => {
     const updatePayload = { type: 'file_updated', rootId: 1, relPath: 'a.jsonl' };
     electronState.emit(IPC_CHANNELS.WATCH_UPDATE, updatePayload);
     expect(onUpdate).toHaveBeenCalledWith(updatePayload);
+    expect(onUpdate.mock.calls[0]).toHaveLength(1);
     unsubUpdate();
     electronState.emit(IPC_CHANNELS.WATCH_UPDATE, updatePayload);
     expect(onUpdate).toHaveBeenCalledTimes(1);

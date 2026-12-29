@@ -36,6 +36,7 @@ const api: TurnstileApi = {
   scan: {
     start: (options?: ScanStartOptions) => ipcRenderer.invoke(IPC_CHANNELS.SCAN_START, options),
     cancel: () => ipcRenderer.invoke(IPC_CHANNELS.SCAN_CANCEL),
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.SCAN_STATE),
     onProgress: (callback: (progress: ScanProgress) => void) =>
       subscribe(IPC_CHANNELS.SCAN_PROGRESS, callback),
     onComplete: (callback: (reports: ScanReport[]) => void) =>

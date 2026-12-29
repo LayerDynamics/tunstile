@@ -7,9 +7,16 @@ files:
   - dist/**/*
   - package.json
   - node_modules/**/*
+  - '!**/*.map'
+  - '!**/better-sqlite3/deps/**'
+  - '!**/better-sqlite3/src/**'
+  - '!**/better-sqlite3/prebuilds/win32-*/**'
+  - '!**/better-sqlite3/prebuilds/linux-*/**'
+  - '!**/better-sqlite3/prebuilds/linuxmusl-*/**'
+  - '!**/better-sqlite3/prebuilds/darwin-x64/**'
 asarUnpack:
   - '**/better-sqlite3/**'
-npmRebuild: true
+npmRebuild: false
 mac:
   category: public.app-category.developer-tools
   target:

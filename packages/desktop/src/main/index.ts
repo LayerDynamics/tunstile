@@ -2,50 +2,47 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, session } from 'electron';
 import { registerIpcHandlers, type IpcController } from './ipc.js';
+import {
+  CSP_HEADER,
+  DEV_CSP_HEADER,
+  isAllowedNavigationUrl,
+  isAllowedRequestUrl,
+} from './security.js';
+
+export { CSP_HEADER, DEV_CSP_HEADER, isAllowedNavigationUrl, isAllowedRequestUrl };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const CSP_HEADER =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'";
-
-export function isAllowedRequestUrl(url: string, isDevMode: boolean): boolean {
-  if (
-    url.startsWith('file://') ||
-    url.startsWith('devtools://') ||
-    url.startsWith('data:')
-  ) {
-    return true;
-  }
-  if (isDevMode && (url.startsWith('http://localhost:5173/') || url.startsWith('ws://localhost:5173/'))) {
-    return true;
-  }
-  return false;
-}
-
 let mainWindow: BrowserWindow | null = null;
 let ipcController: IpcController | null = null;
 let securityHooksInstalled = false;
+let isQuitting = false;
 
-function installSecurityPolicies(): void {
+export function installSecurityPolicies(): void {
   if (securityHooksInstalled) {
     return;
   }
   securityHooksInstalled = true;
 
   const isDevMode = Boolean(process.env.VITE_DEV_SERVER_URL);
+  const rendererDir = path.join(__dirname, '../renderer');
+  const activeCsp = isDevMode ? DEV_CSP_HEADER : CSP_HEADER;
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = {
-      ...details.responseHeaders,
-      'Content-Security-Policy': [CSP_HEADER],
-    };
+    const responseHeaders: Record<string, string | string[]> = {};
+    for (const [key, value] of Object.entries(details.responseHeaders ?? {})) {
+      if (!/^content-security-policy$/i.test(key)) {
+        responseHeaders[key] = value;
+      }
+    }
+    responseHeaders['Content-Security-Policy'] = [activeCsp];
     callback({ responseHeaders });
   });
 
   // FR-17: block all outbound network traffic from renderer/session.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: !isAllowedRequestUrl(details.url, isDevMode) });
+    callback({ cancel: !isAllowedRequestUrl(details.url, isDevMode, rendererDir) });
   });
 
   // Deny all browser permission requests (camera, mic, geolocation, notifications, etc.).
@@ -54,8 +51,11 @@ function installSecurityPolicies(): void {
   });
 }
 
-function createWindow(): BrowserWindow {
+export function createWindow(): BrowserWindow {
   const preloadPath = path.join(__dirname, '../preload/index.cjs');
+  const entryHtmlPath = path.join(__dirname, '../renderer/index.html');
+  const isDevMode = Boolean(process.env.VITE_DEV_SERVER_URL);
+
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -73,8 +73,7 @@ function createWindow(): BrowserWindow {
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const isDevMode = Boolean(process.env.VITE_DEV_SERVER_URL);
-    if (!isAllowedRequestUrl(targetUrl, isDevMode)) {
+    if (!isAllowedNavigationUrl(targetUrl, isDevMode, entryHtmlPath)) {
       event.preventDefault();
     }
   });
@@ -83,7 +82,7 @@ function createWindow(): BrowserWindow {
   if (devServerUrl) {
     void win.loadURL(devServerUrl);
   } else {
-    void win.loadFile(path.join(__dirname, '../renderer/index.html'));
+    void win.loadFile(entryHtmlPath);
   }
 
   win.on('closed', () => {
@@ -97,10 +96,14 @@ function createWindow(): BrowserWindow {
 
 app.whenReady().then(() => {
   installSecurityPolicies();
+  const isDevMode = Boolean(process.env.VITE_DEV_SERVER_URL);
+  const entryHtmlPath = path.join(__dirname, '../renderer/index.html');
   const workerPath = path.join(__dirname, '../worker/scan-worker.js');
   ipcController = registerIpcHandlers({
     workerPath,
     getMainWindow: () => mainWindow,
+    isDevMode,
+    entryHtmlPath,
   });
   mainWindow = createWindow();
 
@@ -117,9 +120,14 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
-  if (ipcController) {
-    ipcController.dispose();
+app.on('before-quit', (event) => {
+  if (!isQuitting && ipcController) {
+    event.preventDefault();
+    isQuitting = true;
+    const controller = ipcController;
     ipcController = null;
+    void controller.disposeAsync().finally(() => {
+      app.quit();
+    });
   }
 });

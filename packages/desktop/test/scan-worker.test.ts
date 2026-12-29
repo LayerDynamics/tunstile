@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ScanReport } from '@turnstile/core';
-import { createWorkerController } from '../src/worker/scan-worker';
+import { createWorkerController, isWorkerCommand } from '../src/worker/scan-worker';
 import type { WorkerEvent } from '../src/shared/ipc-types';
 
 function makeReport(rootId: number, status: ScanReport['status']): ScanReport {
@@ -138,21 +138,7 @@ describe('scan-worker controller', () => {
         return new Promise<ScanReport>((resolve) => {
           releaseScan = () => {
             order.push('scan:end');
-            resolve({
-              rootId: 1,
-              providerId: 'codex',
-              status: 'cancelled',
-              startedAt: '2026-12-29T00:00:00.000Z',
-              finishedAt: '2026-12-29T00:00:01.000Z',
-              durationMs: 1000,
-              filesSeen: 0,
-              filesParsed: 0,
-              filesFallback: 0,
-              filesFailed: 0,
-              filesSkipped: 0,
-              filesDeleted: 0,
-              bytesScanned: 0,
-            });
+            resolve(makeReport(1, 'cancelled'));
           };
         });
       }),
@@ -192,5 +178,115 @@ describe('scan-worker controller', () => {
         reports: [expect.objectContaining({ status: 'cancelled' })],
       }),
     ]);
+  });
+
+  it('catches startWatch throwing inside launchScan finally and emits set_watch error', async () => {
+    const events: WorkerEvent[] = [];
+    const controller = createWorkerController({
+      scanRoot: vi.fn().mockResolvedValue(makeReport(1, 'completed')),
+      scanAllRoots: vi.fn().mockResolvedValue([]),
+      listRoots: vi.fn().mockReturnValue([
+        { id: 1, path: '/root-1', providerId: 'codex', lastScanAt: null },
+      ]),
+      startWatch: vi.fn(() => {
+        throw new Error('watcher boom');
+      }),
+      stopWatch: vi.fn().mockResolvedValue(undefined),
+      emit: (ev) => events.push(ev),
+      close: vi.fn(),
+    });
+
+    await controller.handleCommand({ type: 'set_watch', enabled: true });
+    events.length = 0;
+
+    await expect(
+      controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' }),
+    ).resolves.toBeUndefined();
+
+    expect(events).toEqual([
+      expect.objectContaining({ type: 'scan_complete' }),
+      { type: 'error', message: 'watcher boom', context: 'set_watch' },
+    ]);
+  });
+
+  it('shutdown drains commandQueue, prevents queued set_watch from starting watcher, and ignores new commands', async () => {
+    const order: string[] = [];
+    let releaseScan!: () => void;
+    const startWatch = vi.fn(() => {
+      order.push('watch:start');
+    });
+    const scanAllRoots = vi.fn(async () => {
+      order.push('scanAll:unexpected');
+      return [];
+    });
+
+    const controller = createWorkerController({
+      scanRoot: vi.fn(
+        () =>
+          new Promise<ScanReport>((resolve) => {
+            order.push('scan:start');
+            releaseScan = () => {
+              order.push('scan:end');
+              resolve(makeReport(1, 'cancelled'));
+            };
+          }),
+      ),
+      scanAllRoots,
+      listRoots: vi.fn().mockReturnValue([
+        { id: 1, path: '/root-1', providerId: 'codex', lastScanAt: null },
+      ]),
+      startWatch,
+      stopWatch: vi.fn(async () => {
+        order.push('watch:stop');
+      }),
+      emit: vi.fn(),
+      close: vi.fn(() => {
+        order.push('db:close');
+      }),
+    });
+
+    const scanPromise = controller.handleCommand({ type: 'scan_root', rootPath: '/root-1' });
+    await vi.waitFor(() => {
+      expect(order).toEqual(['watch:stop', 'scan:start']);
+    });
+
+    const queuedWatch = controller.handleCommand({ type: 'set_watch', enabled: true });
+    const shutdownPromise = controller.shutdown();
+
+    // New commands after shutdown starts are ignored.
+    await controller.handleCommand({ type: 'scan_all' });
+
+    releaseScan();
+    await Promise.all([scanPromise, queuedWatch, shutdownPromise]);
+
+    expect(startWatch).not.toHaveBeenCalled();
+    expect(scanAllRoots).not.toHaveBeenCalled();
+    expect(order[order.length - 1]).toBe('db:close');
+    expect(order[order.length - 2]).toBe('watch:stop');
+  });
+
+  it('validates all fields in isWorkerCommand', () => {
+    expect(isWorkerCommand({ type: 'scan_root', rootPath: '/a/.codex' })).toBe(true);
+    expect(isWorkerCommand({ type: 'scan_root', rootPath: '/a/.codex', full: true })).toBe(true);
+    expect(isWorkerCommand({ type: 'scan_root', rootPath: '' })).toBe(false);
+    expect(isWorkerCommand({ type: 'scan_root', rootPath: '   ' })).toBe(false);
+    expect(isWorkerCommand({ type: 'scan_root', rootPath: '/a/.codex', full: 'true' })).toBe(false);
+    expect(isWorkerCommand({ type: 'scan_root' })).toBe(false);
+
+    expect(isWorkerCommand({ type: 'scan_all' })).toBe(true);
+    expect(isWorkerCommand({ type: 'scan_all', full: false })).toBe(true);
+    expect(isWorkerCommand({ type: 'scan_all', full: 1 })).toBe(false);
+
+    expect(isWorkerCommand({ type: 'cancel_scan' })).toBe(true);
+
+    expect(isWorkerCommand({ type: 'set_watch', enabled: true })).toBe(true);
+    expect(isWorkerCommand({ type: 'set_watch', enabled: false })).toBe(true);
+    expect(isWorkerCommand({ type: 'set_watch', enabled: 'true' })).toBe(false);
+    expect(isWorkerCommand({ type: 'set_watch' })).toBe(false);
+
+    expect(isWorkerCommand(null)).toBe(false);
+    expect(isWorkerCommand([])).toBe(false);
+    expect(isWorkerCommand('scan_all')).toBe(false);
+    expect(isWorkerCommand({ type: 'unknown' })).toBe(false);
   });
 });

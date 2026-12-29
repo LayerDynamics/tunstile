@@ -7,14 +7,10 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "noEmit": true,
-    "declaration": false,
-    "types": ["vitest/globals"]
+    "declaration": false
   },
   "include": [
-    "src/shared/**/*.ts",
-    "src/renderer/**/*.ts",
-    "src/renderer/**/*.tsx",
-    "test/**/*.ts",
-    "test/**/*.tsx"
+    "src/shared/**/*",
+    "src/renderer/**/*"
   ]
 }

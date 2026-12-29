@@ -1,6 +1,8 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createDefaultRegistry,
   discoverAgentRoots,
@@ -11,10 +13,13 @@ import {
   IndexStore,
   METRIC_NAMES,
   MetricsEngine,
+  normalizeFilterDate,
+  normalizeFilters,
   type ListParseFailuresFilters,
   type ListSessionsFilters,
   type MetricName,
   type QueryFilters,
+  type SessionOutcome,
 } from '@turnstile/core';
 import {
   dialog,
@@ -25,102 +30,229 @@ import {
 } from 'electron';
 import {
   IPC_CHANNELS,
-  type ExportSaveOptions,
   type ExportSaveResult,
-  type ScanStartOptions,
+  type ScanState,
   type WorkerCommand,
   type WorkerEvent,
 } from '../shared/ipc-types.js';
+import { isAllowedNavigationUrl } from './security.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export interface IpcController {
   dispose(): void;
+  disposeAsync(): Promise<void>;
+}
+
+export interface RegisterIpcOptions {
+  workerPath: string;
+  getMainWindow: () => BrowserWindow | null;
+  isDevMode?: boolean;
+  entryHtmlPath?: string;
+  isTrustedSender?: (url: string) => boolean;
 }
 
 function isValidMetricName(name: string): name is MetricName {
   return (METRIC_NAMES as readonly string[]).includes(name);
 }
 
-const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertPositiveSafeInteger(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Invalid ${label}.`);
+  }
+  return value;
+}
 
 function sanitizeQueryFilters(input: unknown): QueryFilters {
-  if (typeof input !== 'object' || input === null) {
+  if (input === undefined || input === null) {
     return {};
   }
-  const raw = input as Record<string, unknown>;
-  const filters: QueryFilters = {};
-  if (typeof raw.providerId === 'string' && raw.providerId.trim().length > 0) {
-    filters.providerId = raw.providerId.trim();
+  if (!isPlainObject(input)) {
+    throw new Error('Invalid query filters.');
   }
-  if (typeof raw.workspaceId === 'string' && raw.workspaceId.trim().length > 0) {
-    filters.workspaceId = raw.workspaceId.trim();
+
+  const candidate: QueryFilters = {};
+  if (input.providerId !== undefined) {
+    if (typeof input.providerId !== 'string') {
+      throw new Error('Invalid providerId filter.');
+    }
+    const trimmed = input.providerId.trim();
+    if (trimmed.length > 0) {
+      candidate.providerId = trimmed;
+    }
   }
-  if (typeof raw.rootId === 'number' && Number.isInteger(raw.rootId) && raw.rootId > 0) {
-    filters.rootId = raw.rootId;
+  if (input.workspaceId !== undefined) {
+    if (typeof input.workspaceId !== 'string') {
+      throw new Error('Invalid workspaceId filter.');
+    }
+    const trimmed = input.workspaceId.trim();
+    if (trimmed.length > 0) {
+      candidate.workspaceId = trimmed;
+    }
   }
-  if (typeof raw.since === 'string' && raw.since.trim().length > 0) {
-    const since = raw.since.trim();
-    filters.since = DATE_ONLY_RE.test(since) ? `${since}T00:00:00.000Z` : since;
+  if (input.rootId !== undefined) {
+    candidate.rootId = assertPositiveSafeInteger(input.rootId, 'rootId filter');
   }
-  if (typeof raw.until === 'string' && raw.until.trim().length > 0) {
-    const until = raw.until.trim();
-    filters.until = DATE_ONLY_RE.test(until) ? `${until}T23:59:59.999Z` : until;
+  if (input.since !== undefined) {
+    if (typeof input.since !== 'string' || input.since.trim().length === 0) {
+      throw new Error(`Invalid since ISO-8601 date/time: "${String(input.since)}"`);
+    }
+    candidate.since = normalizeFilterDate(input.since, 'since');
   }
-  return filters;
+  if (input.until !== undefined) {
+    if (typeof input.until !== 'string' || input.until.trim().length === 0) {
+      throw new Error(`Invalid until ISO-8601 date/time: "${String(input.until)}"`);
+    }
+    candidate.until = normalizeFilterDate(input.until, 'until');
+  }
+
+  return normalizeFilters(candidate);
 }
+
+const VALID_OUTCOMES = new Set<string>(['completed', 'failed', 'abandoned', 'unknown']);
 
 function sanitizeListSessionsFilters(input: unknown): ListSessionsFilters {
   const base = sanitizeQueryFilters(input);
   const filters: ListSessionsFilters = { ...base };
-  if (typeof input === 'object' && input !== null) {
-    const raw = input as Record<string, unknown>;
-    if (
-      raw.outcome === 'completed' ||
-      raw.outcome === 'failed' ||
-      raw.outcome === 'abandoned' ||
-      raw.outcome === 'unknown'
-    ) {
-      filters.outcome = raw.outcome;
+  if (input === undefined || input === null) {
+    return filters;
+  }
+  const raw = input as Record<string, unknown>;
+  if (raw.outcome !== undefined) {
+    if (typeof raw.outcome !== 'string' || !VALID_OUTCOMES.has(raw.outcome)) {
+      throw new Error(`Invalid outcome filter: "${String(raw.outcome)}".`);
     }
-    if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
-      filters.limit = Math.min(Math.floor(raw.limit), 500);
-    }
-    if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
-      filters.offset = Math.floor(raw.offset);
-    }
+    filters.outcome = raw.outcome as SessionOutcome;
+  }
+  if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
+    filters.limit = Math.min(Math.floor(raw.limit), 500);
+  }
+  if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
+    filters.offset = Math.floor(raw.offset);
   }
   return filters;
 }
 
 function sanitizeListParseFailuresFilters(input: unknown): ListParseFailuresFilters {
+  if (input === undefined || input === null) {
+    return {};
+  }
+  if (!isPlainObject(input)) {
+    throw new Error('Invalid parse failures filters.');
+  }
   const filters: ListParseFailuresFilters = {};
-  if (typeof input === 'object' && input !== null) {
-    const raw = input as Record<string, unknown>;
-    if (typeof raw.rootId === 'number' && Number.isInteger(raw.rootId) && raw.rootId > 0) {
-      filters.rootId = raw.rootId;
-    }
-    if (typeof raw.limit === 'number' && Number.isFinite(raw.limit) && raw.limit > 0) {
-      filters.limit = Math.min(Math.floor(raw.limit), 500);
-    }
-    if (typeof raw.offset === 'number' && Number.isFinite(raw.offset) && raw.offset >= 0) {
-      filters.offset = Math.floor(raw.offset);
-    }
+  if (input.rootId !== undefined) {
+    filters.rootId = assertPositiveSafeInteger(input.rootId, 'rootId filter');
+  }
+  if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
+    filters.limit = Math.min(Math.floor(input.limit), 500);
+  }
+  if (typeof input.offset === 'number' && Number.isFinite(input.offset) && input.offset >= 0) {
+    filters.offset = Math.floor(input.offset);
   }
   return filters;
 }
 
-export function registerIpcHandlers(options: {
-  workerPath: string;
-  getMainWindow: () => BrowserWindow | null;
-}): IpcController {
+async function writeFileAtomicSecure(filePath: string, content: string): Promise<void> {
+  try {
+    const existingStat = await fs.promises.lstat(filePath);
+    if (existingStat.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink: ${filePath}`);
+    }
+    if (existingStat.isDirectory()) {
+      throw new Error(`Export target is a directory: ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tempPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  const flags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(tempPath, flags, 0o600);
+    await handle.writeFile(content, { encoding: 'utf8' });
+    await handle.close();
+    handle = null;
+    enforceSecureFilePermissions(tempPath);
+    await fs.promises.rename(tempPath, filePath);
+  } catch (error) {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    await fs.promises.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+function waitForWorkerExit(
+  child: UtilityProcess,
+  timeoutMs: number,
+  onStart?: () => void,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onExit = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.removeListener('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    child.once('exit', onExit);
+    onStart?.();
+  });
+}
+
+export function registerIpcHandlers(options: RegisterIpcOptions): IpcController {
   const dbPath = getDefaultDbPath();
   const store = new IndexStore(dbPath);
   const registry = createDefaultRegistry();
   const engine = new MetricsEngine(store);
 
+  const isDevMode = options.isDevMode ?? Boolean(process.env.VITE_DEV_SERVER_URL);
+  const entryHtmlPath = options.entryHtmlPath ?? path.join(__dirname, '../renderer/index.html');
+  const isTrustedSender =
+    options.isTrustedSender ??
+    ((url: string) => isAllowedNavigationUrl(url, isDevMode, entryHtmlPath));
+
   let worker: UtilityProcess | null = null;
   let watchEnabled = false;
   let isScanning = false;
+  let disposed = false;
+  let lifecycleQueue: Promise<void> = Promise.resolve();
   const intentionalKills = new Set<UtilityProcess>();
+
+  function runExclusive<T>(task: () => T | Promise<T>): Promise<T> {
+    const next = lifecycleQueue.then(task, task);
+    lifecycleQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   function broadcast(channel: string, payload: unknown): void {
     const win = options.getMainWindow();
@@ -193,76 +325,99 @@ export function registerIpcHandlers(options: {
     return child;
   }
 
-  async function killWorkerAndWait(timeoutMs = 3000): Promise<void> {
+  async function killWorkerAndWait(timeoutMs = 3000, sigkillGraceMs = 1500): Promise<void> {
     const current = worker;
     if (!current) {
       return;
     }
     intentionalKills.add(current);
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (worker === current) {
-          worker = null;
-        }
-        isScanning = false;
-        resolve();
-      };
-      const timer = setTimeout(done, timeoutMs);
-      current.once('exit', done);
+    const exited = await waitForWorkerExit(current, timeoutMs, () => {
       current.kill();
     });
+    if (!exited) {
+      const pid = (current as { pid?: unknown }).pid;
+      if (typeof pid === 'number' && pid > 0) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Process may have exited between timeout and SIGKILL.
+        }
+      }
+      const exitedAfterSigkill = await waitForWorkerExit(current, sigkillGraceMs);
+      if (!exitedAfterSigkill) {
+        throw new Error(
+          'Background worker did not exit after kill and SIGKILL; refusing to mutate the database.',
+        );
+      }
+    }
+    if (worker === current) {
+      worker = null;
+    }
+    isScanning = false;
+    intentionalKills.delete(current);
   }
 
   function sendToWorker(cmd: WorkerCommand): void {
     ensureWorker().postMessage(cmd);
   }
 
+  function removeAllHandlers(): void {
+    for (const channel of Object.values(IPC_CHANNELS)) {
+      ipcMain.removeHandler(channel);
+    }
+  }
+
   const handle = <Args extends unknown[], Result>(
     channel: string,
     handler: (...args: Args) => Result | Promise<Result>,
   ): void => {
-    ipcMain.handle(channel, async (_event, ...args) => handler(...(args as Args)));
+    ipcMain.handle(channel, async (event, ...args) => {
+      const senderUrl = (event as { senderFrame?: { url?: unknown } } | undefined)?.senderFrame
+        ?.url;
+      if (typeof senderUrl === 'string' && senderUrl.length > 0 && !isTrustedSender(senderUrl)) {
+        throw new Error(`Untrusted IPC sender URL: ${senderUrl}`);
+      }
+      return handler(...(args as Args));
+    });
   };
 
   handle(IPC_CHANNELS.ROOTS_LIST, () => store.listRoots());
 
-  handle(IPC_CHANNELS.ROOTS_ADD, async (rawPath: unknown) => {
-    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
-      throw new Error('Root path must be a non-empty string.');
-    }
-    const resolvedInput = path.resolve(rawPath.trim());
-    let stats: fs.Stats;
-    try {
-      stats = fs.statSync(resolvedInput);
-    } catch {
-      throw new Error(`Directory not found: ${resolvedInput}`);
-    }
-    if (!stats.isDirectory()) {
-      throw new Error(`Path is not a directory: ${resolvedInput}`);
-    }
-    let resolved = resolvedInput;
-    try {
-      resolved = fs.realpathSync(resolvedInput);
-    } catch {
-      resolved = resolvedInput;
-    }
-    const adapter = await registry.detectProvider(resolved);
-    store.upsertProvider({
-      id: adapter.id,
-      name: adapter.name,
-      folderSignature: adapter.folderSignature,
-      adapterVersion: adapter.schemaVersion,
-    });
-    const record = store.addRoot(resolved, adapter.id);
-    if (watchEnabled) {
-      sendToWorker({ type: 'set_watch', enabled: true });
-    }
-    return record;
-  });
+  handle(IPC_CHANNELS.ROOTS_ADD, (rawPath: unknown) =>
+    runExclusive(async () => {
+      if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+        throw new Error('Root path must be a non-empty string.');
+      }
+      const resolvedInput = path.resolve(rawPath.trim());
+      let stats: fs.Stats;
+      try {
+        stats = await fs.promises.stat(resolvedInput);
+      } catch {
+        throw new Error(`Directory not found: ${resolvedInput}`);
+      }
+      if (!stats.isDirectory()) {
+        throw new Error(`Path is not a directory: ${resolvedInput}`);
+      }
+      let resolved = resolvedInput;
+      try {
+        resolved = await fs.promises.realpath(resolvedInput);
+      } catch {
+        resolved = resolvedInput;
+      }
+      const adapter = await registry.detectProvider(resolved);
+      store.upsertProvider({
+        id: adapter.id,
+        name: adapter.name,
+        folderSignature: adapter.folderSignature,
+        adapterVersion: adapter.schemaVersion,
+      });
+      const record = store.addRoot(resolved, adapter.id);
+      if (watchEnabled) {
+        sendToWorker({ type: 'set_watch', enabled: true });
+      }
+      return record;
+    }),
+  );
 
   handle(IPC_CHANNELS.ROOTS_PICK_FOLDER, async () => {
     const win = options.getMainWindow();
@@ -284,58 +439,91 @@ export function registerIpcHandlers(options: {
       typeof rawParentDir === 'string' && rawParentDir.trim().length > 0
         ? path.resolve(rawParentDir.trim())
         : os.homedir();
+    if (path.parse(parentDir).root === parentDir) {
+      throw new Error('Refusing to scan filesystem root directory.');
+    }
+    let stats: fs.Stats;
+    try {
+      stats = await fs.promises.stat(parentDir);
+    } catch {
+      throw new Error(`Directory not found: ${parentDir}`);
+    }
+    if (!stats.isDirectory()) {
+      throw new Error(`Path is not a directory: ${parentDir}`);
+    }
     return discoverAgentRoots(parentDir, { maxDepth: 5 });
   });
 
-  handle(IPC_CHANNELS.ROOTS_REMOVE, async (rawRootId: unknown) => {
-    if (typeof rawRootId !== 'number' || !Number.isInteger(rawRootId) || rawRootId <= 0) {
-      throw new Error('Invalid rootId.');
-    }
-    const wasScanning = isScanning;
-    if (isScanning || watchEnabled) {
+  handle(IPC_CHANNELS.ROOTS_REMOVE, (rawRootId: unknown) =>
+    runExclusive(async () => {
+      const rootId = assertPositiveSafeInteger(rawRootId, 'rootId');
+      const existing = store.listRoots().find((r) => r.id === rootId);
+      if (!existing) {
+        throw new Error(`Unknown rootId: ${rootId}`);
+      }
+      const wasScanning = isScanning;
+      if (isScanning || watchEnabled) {
+        await killWorkerAndWait();
+      }
+      if (wasScanning) {
+        store.cancelRunningScanRuns();
+      }
+      store.removeRoot(rootId);
+      if (wasScanning) {
+        broadcast(IPC_CHANNELS.SCAN_COMPLETE, []);
+      }
+      if (watchEnabled && store.listRoots().length > 0) {
+        sendToWorker({ type: 'set_watch', enabled: true });
+      }
+    }),
+  );
+
+  handle(IPC_CHANNELS.ROOTS_PURGE_ALL, () =>
+    runExclusive(async () => {
       await killWorkerAndWait();
-    }
-    if (wasScanning) {
-      store.cancelRunningScanRuns();
-    }
-    store.removeRoot(rawRootId);
-    if (wasScanning) {
-      broadcast(IPC_CHANNELS.SCAN_COMPLETE, []);
-    }
-    if (watchEnabled && store.listRoots().length > 0) {
-      sendToWorker({ type: 'set_watch', enabled: true });
-    }
-  });
+      watchEnabled = false;
+      isScanning = false;
+      store.purgeAll();
+    }),
+  );
 
-  handle(IPC_CHANNELS.ROOTS_PURGE_ALL, async () => {
-    watchEnabled = false;
-    isScanning = false;
-    await killWorkerAndWait();
-    store.purgeAll();
-  });
-
-  handle(IPC_CHANNELS.SCAN_START, (rawOptions: unknown) => {
-    const opts = (rawOptions ?? {}) as ScanStartOptions;
-    if (typeof opts.rootId === 'number' && Number.isInteger(opts.rootId) && opts.rootId > 0) {
-      const root = store.listRoots().find((r) => r.id === opts.rootId);
-      if (!root) {
-        throw new Error(`Unknown rootId: ${opts.rootId}`);
+  handle(IPC_CHANNELS.SCAN_START, (rawOptions: unknown) =>
+    runExclusive(() => {
+      if (rawOptions !== undefined && !isPlainObject(rawOptions)) {
+        throw new Error('Invalid scan options.');
       }
-      const cmd: WorkerCommand = { type: 'scan_root', rootPath: root.path };
+      const opts = rawOptions ?? {};
+      let full: boolean | undefined;
       if (opts.full !== undefined) {
-        cmd.full = Boolean(opts.full);
+        if (typeof opts.full !== 'boolean') {
+          throw new Error('Invalid full option: expected boolean.');
+        }
+        full = opts.full;
       }
-      isScanning = true;
+
+      if (opts.rootId !== undefined) {
+        const rootId = assertPositiveSafeInteger(opts.rootId, 'rootId');
+        const root = store.listRoots().find((r) => r.id === rootId);
+        if (!root) {
+          throw new Error(`Unknown rootId: ${rootId}`);
+        }
+        const cmd: WorkerCommand = { type: 'scan_root', rootPath: root.path };
+        if (full !== undefined) {
+          cmd.full = full;
+        }
+        sendToWorker(cmd);
+        isScanning = true;
+        return;
+      }
+
+      const cmd: WorkerCommand = { type: 'scan_all' };
+      if (full !== undefined) {
+        cmd.full = full;
+      }
       sendToWorker(cmd);
-      return;
-    }
-    const cmd: WorkerCommand = { type: 'scan_all' };
-    if (opts.full !== undefined) {
-      cmd.full = Boolean(opts.full);
-    }
-    isScanning = true;
-    sendToWorker(cmd);
-  });
+      isScanning = true;
+    }),
+  );
 
   handle(IPC_CHANNELS.SCAN_CANCEL, () => {
     if (worker) {
@@ -343,11 +531,22 @@ export function registerIpcHandlers(options: {
     }
   });
 
-  handle(IPC_CHANNELS.WATCH_SET, (rawEnabled: unknown) => {
-    watchEnabled = Boolean(rawEnabled);
-    sendToWorker({ type: 'set_watch', enabled: watchEnabled });
-    return watchEnabled;
-  });
+  handle(IPC_CHANNELS.SCAN_STATE, (): ScanState => ({ isScanning, watchEnabled }));
+
+  handle(IPC_CHANNELS.WATCH_SET, (rawEnabled: unknown) =>
+    runExclusive(() => {
+      if (typeof rawEnabled !== 'boolean') {
+        throw new Error('Watch enabled flag must be a boolean.');
+      }
+      if (!rawEnabled && !worker) {
+        watchEnabled = false;
+        return false;
+      }
+      sendToWorker({ type: 'set_watch', enabled: rawEnabled });
+      watchEnabled = rawEnabled;
+      return watchEnabled;
+    }),
+  );
 
   handle(IPC_CHANNELS.METRICS_OVERVIEW, (rawFilters: unknown) =>
     engine.getOverviewSummary(sanitizeQueryFilters(rawFilters)),
@@ -366,8 +565,8 @@ export function registerIpcHandlers(options: {
       return null;
     }
     let detailOptions: { limit?: number } | undefined;
-    if (typeof rawOptions === 'object' && rawOptions !== null) {
-      const rawLimit = (rawOptions as Record<string, unknown>).limit;
+    if (isPlainObject(rawOptions)) {
+      const rawLimit = rawOptions.limit;
       if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0) {
         detailOptions = { limit: Math.max(1, Math.min(500, Math.trunc(rawLimit))) };
       }
@@ -388,18 +587,29 @@ export function registerIpcHandlers(options: {
   });
 
   handle(IPC_CHANNELS.EXPORT_SAVE, async (rawOptions: unknown): Promise<ExportSaveResult> => {
-    const opts = (rawOptions ?? {}) as ExportSaveOptions;
-    if (opts.format !== 'json' && opts.format !== 'csv') {
-      throw new Error(`Invalid export format: "${String(opts.format)}". Expected "json" or "csv".`);
+    if (!isPlainObject(rawOptions)) {
+      throw new Error('Invalid export options.');
     }
-    const format = opts.format;
-    const filters = sanitizeQueryFilters(opts.filters);
+    if (rawOptions.format !== 'json' && rawOptions.format !== 'csv') {
+      throw new Error(
+        `Invalid export format: "${String(rawOptions.format)}". Expected "json" or "csv".`,
+      );
+    }
+    const format = rawOptions.format;
+    const filters = sanitizeQueryFilters(rawOptions.filters);
     let metric: MetricName = 'sessions_per_day';
-    if (opts.metric !== undefined) {
-      if (typeof opts.metric !== 'string' || !isValidMetricName(opts.metric)) {
-        throw new Error(`Unknown metric: "${String(opts.metric)}".`);
+    if (rawOptions.metric !== undefined) {
+      if (typeof rawOptions.metric !== 'string' || !isValidMetricName(rawOptions.metric)) {
+        throw new Error(`Unknown metric: "${String(rawOptions.metric)}".`);
       }
-      metric = opts.metric;
+      metric = rawOptions.metric;
+    }
+    let view: 'byModel' | 'byDay' | undefined;
+    if (rawOptions.view !== undefined) {
+      if (rawOptions.view !== 'byModel' && rawOptions.view !== 'byDay') {
+        throw new Error(`Invalid export view: "${String(rawOptions.view)}".`);
+      }
+      view = rawOptions.view;
     }
 
     const win = options.getMainWindow();
@@ -424,26 +634,44 @@ export function registerIpcHandlers(options: {
 
     const content =
       format === 'csv'
-        ? exportMetricsCsv(engine, metric, filters)
+        ? exportMetricsCsv(engine, metric, filters, view ? { view } : undefined)
         : exportMetricsJson(engine, filters);
 
-    fs.writeFileSync(result.filePath, content, { encoding: 'utf8', mode: 0o600 });
-    enforceSecureFilePermissions(result.filePath);
+    await writeFileAtomicSecure(result.filePath, content);
     return { saved: true, path: result.filePath };
   });
 
   return {
     dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
       if (worker) {
         intentionalKills.add(worker);
         worker.kill();
         worker = null;
       }
+      intentionalKills.clear();
+      isScanning = false;
       store.cancelRunningScanRuns();
-      for (const channel of Object.values(IPC_CHANNELS)) {
-        ipcMain.removeHandler(channel);
-      }
+      removeAllHandlers();
       store.close();
+    },
+    async disposeAsync(): Promise<void> {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      try {
+        await killWorkerAndWait();
+      } finally {
+        intentionalKills.clear();
+        isScanning = false;
+        store.cancelRunningScanRuns();
+        removeAllHandlers();
+        store.close();
+      }
     },
   };
 }

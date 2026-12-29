@@ -272,6 +272,7 @@ function createMockApi(): TurnstileApi {
     scan: {
       start: vi.fn().mockResolvedValue(undefined),
       cancel: vi.fn().mockResolvedValue(undefined),
+      getState: vi.fn().mockResolvedValue({ isScanning: false, watchEnabled: false }),
       onProgress: vi.fn().mockReturnValue(() => undefined),
       onComplete: vi.fn().mockReturnValue(() => undefined),
     },

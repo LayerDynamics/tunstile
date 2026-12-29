@@ -14,20 +14,9 @@ import type {
   WorkspaceRecord,
 } from '../types.js';
 
-export const METRIC_NAMES = [
-  'files_by_category',
-  'sessions_per_day',
-  'session_duration',
-  'outcome_rates',
-  'tool_calls',
-  'error_and_retry_rates',
-  'token_usage_and_cost',
-  'artifacts_per_session',
-  'activity_per_workspace',
-  'adapter_coverage',
-] as const;
+import { METRIC_NAMES, type MetricName } from './names.js';
 
-export type MetricName = (typeof METRIC_NAMES)[number];
+export { METRIC_NAMES, type MetricName };
 
 export interface MetricResult<T> {
   metric: MetricName;

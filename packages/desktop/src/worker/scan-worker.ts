@@ -44,6 +44,8 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
   let scanGeneration = 0;
   let cancelledThroughGen = 0;
   let watchEnabled = false;
+  let shuttingDown = false;
+  let shutdownPromise: Promise<void> | null = null;
   let commandQueue: Promise<void> = Promise.resolve();
 
   function enqueue(task: () => Promise<void>): Promise<void> {
@@ -73,7 +75,7 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
     return enqueue(async () => {
       await settleActiveScan();
 
-      if (myGen !== scanGeneration) {
+      if (shuttingDown || myGen !== scanGeneration) {
         return;
       }
 
@@ -85,13 +87,17 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
       // Pause watcher while scanning so RootWatcher and ScanOrchestrator never write concurrently.
       await deps.stopWatch();
 
+      if (shuttingDown || myGen !== scanGeneration) {
+        return;
+      }
+
       const controller = new AbortController();
       activeAbort = controller;
 
       const options: ScanRootOptions = {
         signal: controller.signal,
         onProgress(progress) {
-          if (myGen === scanGeneration) {
+          if (!shuttingDown && myGen === scanGeneration) {
             deps.emit({ type: 'scan_progress', progress });
           }
         },
@@ -106,11 +112,11 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
             cmd.type === 'scan_root'
               ? [await deps.scanRoot(cmd.rootPath, options)]
               : await deps.scanAllRoots(options);
-          if (myGen === scanGeneration) {
+          if (!shuttingDown && myGen === scanGeneration) {
             deps.emit({ type: 'scan_complete', reports });
           }
         } catch (error) {
-          if (myGen !== scanGeneration) {
+          if (shuttingDown || myGen !== scanGeneration) {
             return;
           }
           if (isAbortError(error, controller.signal)) {
@@ -124,12 +130,17 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
             activeAbort = null;
             activeScanPromise = null;
           }
-          if (watchEnabled && myGen === scanGeneration) {
-            const roots = deps.listRoots();
-            if (roots.length > 0) {
-              deps.startWatch(roots, (event) => {
-                deps.emit({ type: 'watch_update', event });
-              });
+          if (!shuttingDown && watchEnabled && myGen === scanGeneration) {
+            try {
+              const roots = deps.listRoots();
+              if (roots.length > 0) {
+                deps.startWatch(roots, (event) => {
+                  deps.emit({ type: 'watch_update', event });
+                });
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              deps.emit({ type: 'error', message, context: 'set_watch' });
             }
           }
         }
@@ -141,9 +152,12 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
   }
 
   async function applyWatch(enabled: boolean): Promise<void> {
+    if (shuttingDown) {
+      return;
+    }
     watchEnabled = enabled;
     await deps.stopWatch();
-    if (!watchEnabled) {
+    if (shuttingDown || !watchEnabled) {
       return;
     }
     const roots = deps.listRoots();
@@ -157,6 +171,9 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
 
   return {
     async handleCommand(cmd: WorkerCommand): Promise<void> {
+      if (shuttingDown) {
+        return;
+      }
       switch (cmd.type) {
         case 'scan_root':
         case 'scan_all': {
@@ -172,6 +189,9 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
         }
         case 'set_watch': {
           await enqueue(async () => {
+            if (shuttingDown) {
+              return;
+            }
             try {
               await applyWatch(cmd.enabled);
             } catch (error) {
@@ -183,12 +203,20 @@ export function createWorkerController(deps: WorkerControllerDeps): WorkerContro
         }
       }
     },
-    async shutdown(): Promise<void> {
+    shutdown(): Promise<void> {
+      if (shutdownPromise) {
+        return shutdownPromise;
+      }
+      shuttingDown = true;
       cancelledThroughGen = ++scanGeneration;
       activeAbort?.abort();
-      await settleActiveScan();
-      await deps.stopWatch();
-      deps.close();
+      shutdownPromise = (async () => {
+        await commandQueue;
+        await settleActiveScan();
+        await deps.stopWatch();
+        deps.close();
+      })();
+      return shutdownPromise;
     },
   };
 }
@@ -211,17 +239,27 @@ function createWorkerRuntime(emit: (event: WorkerEvent) => void): WorkerControll
   });
 }
 
-function isWorkerCommand(value: unknown): value is WorkerCommand {
-  if (typeof value !== 'object' || value === null || !('type' in value)) {
+export function isWorkerCommand(value: unknown): value is WorkerCommand {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !('type' in value)) {
     return false;
   }
-  const type = (value as { type?: unknown }).type;
-  return (
-    type === 'scan_root' ||
-    type === 'scan_all' ||
-    type === 'cancel_scan' ||
-    type === 'set_watch'
-  );
+  const raw = value as Record<string, unknown>;
+  switch (raw.type) {
+    case 'scan_root':
+      return (
+        typeof raw.rootPath === 'string' &&
+        raw.rootPath.trim().length > 0 &&
+        (raw.full === undefined || typeof raw.full === 'boolean')
+      );
+    case 'scan_all':
+      return raw.full === undefined || typeof raw.full === 'boolean';
+    case 'cancel_scan':
+      return true;
+    case 'set_watch':
+      return typeof raw.enabled === 'boolean';
+    default:
+      return false;
+  }
 }
 
 const parentPort = (process as NodeJS.Process & { parentPort?: ParentPortLike }).parentPort;
@@ -230,7 +268,15 @@ if (parentPort) {
   const emit = (event: WorkerEvent): void => {
     parentPort.postMessage(event);
   };
-  const runtime = createWorkerRuntime(emit);
+
+  let runtime: WorkerController;
+  try {
+    runtime = createWorkerRuntime(emit);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    emit({ type: 'error', message, context: 'startup' });
+    process.exit(1);
+  }
 
   parentPort.on('message', (messageEvent) => {
     const payload = messageEvent.data;
@@ -238,10 +284,18 @@ if (parentPort) {
       emit({ type: 'error', message: 'Invalid worker command payload.', context: 'ipc' });
       return;
     }
-    void runtime.handleCommand(payload);
+    void runtime.handleCommand(payload).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      emit({ type: 'error', message, context: 'ipc' });
+    });
   });
 
+  let terminating = false;
   const handleTermination = (): void => {
+    if (terminating) {
+      return;
+    }
+    terminating = true;
     void runtime.shutdown().finally(() => {
       process.exit(0);
     });
