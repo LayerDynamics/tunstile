@@ -13,7 +13,7 @@
 |------|-----------|-------------|--------|---------|-------|-------|
 | 1 | M1 | Monorepo scaffold, types, secure paths | Done | `c20afd3` | 10/10 pass (`paths.test.ts`), typecheck & build pass | `better-sqlite3@13.2.0` for Node v26 |
 | 2 | M1 | Secret redactor & `better-sqlite3` IndexStore | Done | `21c3c3a` | 58/58 pass (`paths`, `redact`, `store`), typecheck & build pass | 12 tables, 10 indexes, 0o600 perms incl. post-VACUUM |
-| 3 | M1 | Streaming walker, SHA-256 hasher, root discoverer | Pending | — | — | — |
+| 3 | M1 | Streaming walker, SHA-256 hasher, root discoverer | Done | `241e56f` | 70/70 pass (`walker.test.ts`: 12/12), typecheck & build pass | `0o555` read-only & symlink cycle tests pass |
 | 4 | M2 | Adapter registry, JSONL streamer, Generic & Codex adapters | Pending | — | — | — |
 | 5 | M2 | Incremental `ScanOrchestrator` & `chokidar` `RootWatcher` | Pending | — | — | — |
 | 6 | M2 | SQL `MetricsEngine` & JSON/CSV exporter | Pending | — | — | — |
