@@ -26,8 +26,10 @@ const AUTH_DIGEST_QUOTED_REGEX =
   /\b((?:Proxy-)?Authorization(?:\\*["'])?\s*:\s*\\*["'])(Digest)\s+(?!\[REDACTED:)(?:\\.|[^\r\n"'])+/gi;
 const AUTH_DIGEST_RAW_REGEX =
   /\b((?:Proxy-)?Authorization\s*:\s*)(Digest)\s+(?!\[REDACTED:)[^\r\n]+/gi;
-const COOKIE_HEADER_REGEX =
-  /(\b(?:Set-Cookie|Cookie)(?:\\*["'])?\s*:\s*\\*["']?)(?!\[REDACTED:)([^\r\n"'\\]+)/gi;
+const COOKIE_HEADER_QUOTED_REGEX =
+  /(\b(?:Set-Cookie|Cookie)(?:\\*["'])?\s*:\s*\\*["'])(?!\[REDACTED:)(?:\\.|[^\r\n"'])+/gi;
+const COOKIE_HEADER_RAW_REGEX =
+  /(\b(?:Set-Cookie|Cookie)\s*:\s*)(?!\[REDACTED:)[^\r\n]+/gi;
 
 const ANTHROPIC_KEY_REGEX = /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g;
 const STRIPE_KEY_REGEX = /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}\b/g;
@@ -41,7 +43,7 @@ const GITLAB_TOKEN_REGEX = /\bglpat-[0-9A-Za-z_-]{20,}\b/g;
 const HF_TOKEN_REGEX = /\bhf_[0-9A-Za-z]{20,}\b/g;
 const NPM_TOKEN_REGEX = /\bnpm_[0-9A-Za-z]{20,}\b/g;
 const SENDGRID_KEY_REGEX = /\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b/g;
-const BEARER_TOKEN_REGEX = /\bBearer\s+(?!\[REDACTED:)[A-Za-z0-9\-._~+/=]{8,}/g;
+const BEARER_TOKEN_REGEX = /\bBearer\s+(?!\[REDACTED:)[A-Za-z0-9\-._~+/=]{8,}/gi;
 const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
 const SECRET_KEYWORD_SOURCE =
@@ -52,7 +54,11 @@ const AUTHORIZATION_FAST_RE = /authorization/i;
 const COOKIE_FAST_RE = /cookie/i;
 
 const TOML_TRIPLE_SECRET_REGEX = new RegExp(
-  `(\\b${SECRET_KEYWORD_SOURCE}\\s*=\\s*)("""|''')([\\s\\S]*?)\\2`,
+  `(\\b${SECRET_KEYWORD_SOURCE}\\s*=\\s*)("""|''')(?!\\[REDACTED:)([\\s\\S]*?)\\2`,
+  'gi',
+);
+const TOML_TRIPLE_UNCLOSED_REGEX = new RegExp(
+  `(\\b${SECRET_KEYWORD_SOURCE}\\s*=\\s*)("""|''')(?!\\[REDACTED:)[\\s\\S]*$`,
   'gi',
 );
 const YAML_BLOCK_SECRET_REGEX = new RegExp(
@@ -61,9 +67,17 @@ const YAML_BLOCK_SECRET_REGEX = new RegExp(
 );
 const QUERY_SECRET_REGEX =
   /([?&](?:key|sig|signature|X-Amz-Signature|token|api_key)=)(?!\[REDACTED:)([^&\s"'`<>#]+)/gi;
-const GENERIC_SECRET_QUOTED_REGEX = new RegExp(
-  `(\\b${SECRET_KEYWORD_SOURCE}(?:\\\\*["'])?\\s*[:=]\\s*)(\\\\*["'])((?!\\[REDACTED:)(?:(?!\\2)[^\\r\\n]){16,})(\\2)`,
+const GENERIC_SECRET_RAW_QUOTED_REGEX = new RegExp(
+  `(\\b${SECRET_KEYWORD_SOURCE}(?:["'])?\\s*[:=]\\s*)(["'])((?!\\[REDACTED:)(?:\\\\[^\\r\\n]|(?!\\2)[^\\\\\\r\\n]){16,})(\\2)`,
   'gi',
+);
+const GENERIC_SECRET_ESCAPED_QUOTED_REGEX = new RegExp(
+  `(\\b${SECRET_KEYWORD_SOURCE}(?:\\\\+["'])?\\s*[:=]\\s*)(\\\\+["'])((?!\\[REDACTED:)(?:(?!\\2)[^\\r\\n]){16,})(\\2)`,
+  'gi',
+);
+const GENERIC_SECRET_UNCLOSED_QUOTED_REGEX = new RegExp(
+  `(\\b${SECRET_KEYWORD_SOURCE}(?:\\\\*["'])?\\s*[:=]\\s*)(\\\\*["'])((?!\\[REDACTED:)(?:\\\\[^\\r\\n]|(?!\\2)[^\\\\\\r\\n]){16,})$`,
+  'gim',
 );
 const GENERIC_SECRET_UNQUOTED_REGEX = new RegExp(
   `(\\b${SECRET_KEYWORD_SOURCE}\\s*[:=]\\s*)(?!\\[REDACTED:)(?!\\\\*["'])([^\\s"'&,;]{16,})`,
@@ -111,7 +125,7 @@ function redactPemBlocks(input: string): { text: string; count: number } {
 
     const label = input.slice(labelStart, labelEnd);
     if (!PEM_LABEL_REGEX.test(label)) {
-      const nextPos = labelEnd + PEM_MARKER_SUFFIX.length;
+      const nextPos = labelEnd;
       out += input.slice(pos, nextPos);
       pos = nextPos;
       continue;
@@ -202,7 +216,11 @@ export function redactSecrets(
   }
 
   if (hasColon && COOKIE_FAST_RE.test(text)) {
-    text = text.replace(COOKIE_HEADER_REGEX, (_match, prefix: string) => {
+    text = text.replace(COOKIE_HEADER_QUOTED_REGEX, (_match, prefix: string) => {
+      redactedCount += 1;
+      return `${prefix}[REDACTED:COOKIE]`;
+    });
+    text = text.replace(COOKIE_HEADER_RAW_REGEX, (_match, prefix: string) => {
       redactedCount += 1;
       return `${prefix}[REDACTED:COOKIE]`;
     });
@@ -220,6 +238,13 @@ export function redactSecrets(
   if (hasSecretKeyword && hasEquals && (text.includes('"""') || text.includes("'''"))) {
     text = text.replace(
       TOML_TRIPLE_SECRET_REGEX,
+      (_match, prefix: string, quote: string) => {
+        redactedCount += 1;
+        return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
+      },
+    );
+    text = text.replace(
+      TOML_TRIPLE_UNCLOSED_REGEX,
       (_match, prefix: string, quote: string) => {
         redactedCount += 1;
         return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
@@ -250,10 +275,24 @@ export function redactSecrets(
 
   if (hasSecretKeyword && (text.includes('"') || text.includes("'"))) {
     text = text.replace(
-      GENERIC_SECRET_QUOTED_REGEX,
+      GENERIC_SECRET_ESCAPED_QUOTED_REGEX,
       (_match, prefix: string, quote: string, _secret: string, endQuote: string) => {
         redactedCount += 1;
         return `${prefix}${quote}[REDACTED:SECRET]${endQuote}`;
+      },
+    );
+    text = text.replace(
+      GENERIC_SECRET_RAW_QUOTED_REGEX,
+      (_match, prefix: string, quote: string, _secret: string, endQuote: string) => {
+        redactedCount += 1;
+        return `${prefix}${quote}[REDACTED:SECRET]${endQuote}`;
+      },
+    );
+    text = text.replace(
+      GENERIC_SECRET_UNCLOSED_QUOTED_REGEX,
+      (_match, prefix: string, quote: string) => {
+        redactedCount += 1;
+        return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
       },
     );
   }

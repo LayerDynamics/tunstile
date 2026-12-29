@@ -693,7 +693,9 @@ export class ScanOrchestrator {
         }
       }
 
-      this.store.invalidateSnapshots();
+      if (mutated) {
+        this.store.invalidateSnapshots();
+      }
       const finishedAt = new Date().toISOString();
       this.store.updateRootLastScan(root.id, finishedAt);
 
@@ -739,9 +741,9 @@ export class ScanOrchestrator {
       (rootRecord ? this.registry.getById(rootRecord.providerId) : undefined) ??
       (await this.registry.detectProvider(resolvedRoot));
 
-    let stat: fs.Stats;
+    let stat: fs.BigIntStats;
     try {
-      stat = await fsp.stat(resolvedAbs);
+      stat = await fsp.stat(resolvedAbs, { bigint: true });
     } catch (err) {
       const code =
         err instanceof Error && 'code' in err && typeof err.code === 'string'
@@ -768,6 +770,9 @@ export class ScanOrchestrator {
       return 'skipped';
     }
 
+    const size = Number(stat.size);
+    const mtimeMs = Number(stat.mtimeMs);
+
     const prev = this.store.getFileFingerprint(rootId, relPath);
     const expectedAdapter = provider.canParse(relPath)
       ? provider
@@ -779,8 +784,8 @@ export class ScanOrchestrator {
     if (
       prev &&
       sameAdapter &&
-      prev.size === stat.size &&
-      prev.mtimeMs === stat.mtimeMs &&
+      prev.size === size &&
+      prev.mtimeMs === mtimeMs &&
       prev.parseStatus !== 'failed'
     ) {
       return 'skipped';
@@ -795,8 +800,8 @@ export class ScanOrchestrator {
         provider,
         relPath,
         resolvedAbs,
-        stat.size,
-        stat.mtimeMs,
+        size,
+        mtimeMs,
         '',
         formatError(err),
       );
@@ -805,7 +810,7 @@ export class ScanOrchestrator {
     }
 
     if (prev && sameAdapter && prev.hash === hash && prev.parseStatus !== 'failed') {
-      this.store.updateFileMtime(prev.id, stat.mtimeMs);
+      this.store.updateFileMtime(prev.id, mtimeMs);
       return 'skipped';
     }
 
@@ -815,8 +820,8 @@ export class ScanOrchestrator {
       {
         absPath: resolvedAbs,
         relPath,
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
+        size,
+        mtimeMs,
       },
       hash,
     );

@@ -86,14 +86,14 @@ Run the NFR stress benchmarks (pure Node.js, OQ-7):
 BENCH_FILE_COUNT=100000 pnpm --filter @turnstile/core bench
 ```
 
-Measured on Apple Silicon (Wave 6, post-adversarial audit):
+Measured on Apple Silicon (final post-audit verification):
 
 | Benchmark | Target | Measured |
 |-----------|--------|----------|
-| Initial scan throughput (200 MiB mixed) | >= 50 MB/s | `56.74 MiB/s` |
-| Peak RSS on 1.50 GiB single rollout JSONL | < 1024 MiB | `307.94 MiB` |
-| No-change incremental rescan (100k files) | < 2000 ms | `1802.53 ms` |
-| Dashboard query latency (p95, uncached) | < 300 ms | `5.74 ms` (worst metric `6.05 ms`) |
+| Initial scan throughput (200 MiB mixed) | >= 50 MB/s | `52.83 MiB/s` |
+| Peak RSS on 1.50 GiB single rollout JSONL | < 1024 MiB | `249.09 MiB` |
+| No-change incremental rescan (100k files) | < 2000 ms | `1697.82 ms` |
+| Dashboard query latency (p95, uncached) | < 300 ms | `5.50 ms` (worst metric `5.76 ms`) |
 
 ## Security & Privacy
 

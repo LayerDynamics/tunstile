@@ -26,7 +26,7 @@ All renderer ↔ main communication passes through `contextBridge.exposeInMainWo
 | `metrics.sessionDetail(sessionId, options?)` | `METRICS_SESSION_DETAIL` | `turnstile:metrics:sessionDetail` | Clamps `options.limit` to `0..500`; empty ID returns `null`. |
 | `metrics.parseFailures(filters?)` | `METRICS_PARSE_FAILURES` | `turnstile:metrics:parseFailures` | Paginated hard failures (`parse_status = 'failed'`), clamps `limit` to `500`. |
 | `metrics.workspaces(providerId?)` | `METRICS_WORKSPACES` | `turnstile:metrics:workspaces` | Returns `WorkspaceRecord[]`. |
-| `export.save(options)` | `EXPORT_SAVE` | `turnstile:export:save` | Native save dialog; accepts `{ format, metric?, filters?, view?: 'byModel' \| 'byDay' }`; rejects symlinks via `lstatSync`, creates missing parent dirs at `0o700`, writes sibling temp file (`O_CREAT \| O_EXCL \| O_WRONLY \| O_NOFOLLOW`, `0o600`), and atomically `rename`s. |
+| `export.save(options)` | `EXPORT_SAVE` | `turnstile:export:save` | Native save dialog; accepts `{ format, metric?, filters?, view?: 'byModel' \| 'byDay' }` (`metric` scopes JSON exports to one metric or exports all 10 when omitted; CSV defaults to `'sessions_per_day'` when omitted; `view` is only valid when `format === 'csv'` and `metric === 'token_usage_and_cost'`); rejects symlinks via `lstatSync`, creates missing parent dirs at `0o700`, writes sibling temp file (`O_CREAT \| O_EXCL \| O_WRONLY \| O_NOFOLLOW`, `0o600`, `handle.chmod(0o600)`), and atomically `rename`s. |
 
 ### Push Event Channels (`webContents.send` / `ipcRenderer.on`)
 
@@ -41,7 +41,7 @@ Each subscribe method returns an `unsubscribe: () => void` cleanup callback.
 ### UtilityProcess Protocol (`scan-worker.ts`)
 
 - Strict field-level `isWorkerCommand` validator guards all inbound messages.
-- `createWorkerRuntime` startup errors emit `{ type: 'error' }` and exit cleanly rather than leaving an unhandled rejection.
+- `createWorkerRuntime` startup errors emit `{ type: 'error', context: 'startup' }` and call `process.exit(1)` (which also triggers the main process's `worker_exit` handler).
 - `shutdown()` sets `shuttingDown = true`, aborts any active scan, drains `commandQueue`, stops the watcher, and closes SQLite (with double-signal protection).
 - `startWatch` in scan `finally` is wrapped in `try/catch` so watch startup errors emit `{ type: 'error' }` without losing scan completion.
 - Main process `before-quit` awaits `disposeAsync()` to terminate the worker cleanly (with `SIGKILL` escalation on timeout).
@@ -62,7 +62,7 @@ Each subscribe method returns an `unsubscribe: () => void` cleanup callback.
 
 Programmatic entrypoint: `runCli(argv: string[], io?: { stdout?, stderr? }): Promise<number>`. Binary entrypoint: `packages/cli/dist/bin.js` (`turnstile`). Version (`--version`) is read dynamically from `packages/cli/package.json`.
 
-**Read-only zero-create mode:** Read-only commands (`status`, `metrics`, `export`) open the database with `{ readonly: true }` and return empty/zero-create error handling when the DB file does not yet exist instead of creating an empty DB.
+**Read-only zero-create mode:** Read-only commands (`status`, `metrics`, `export`) open the database with `{ readonly: true }` (refusing symlinks on POSIX) and fall back to an in-memory empty store (`:memory:`) when the DB file does not yet exist, returning empty success output without creating a file on disk.
 
 **Exit codes:** `0` success (and `--help`/`--version`), `1` runtime/I/O error (inaccessible path, missing root ID, `--discover --watch` finding 0 roots, desktop app not built/launch error), `2` invalid arguments, unknown metric name, invalid ISO timestamp / `since > until`, missing/invalid `--format`, `--format csv` without `--metric`, invalid `--view`, non-positive-int `--root` (strict `/^[1-9]\d*$/`), or `purge` without `--yes`. `SIGINT`/`SIGTERM` during initial scan abort via `AbortController` and exit `130`/`143`.
 

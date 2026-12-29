@@ -358,14 +358,14 @@ export function RootsView({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+            <div className="inline-flex items-center gap-2 text-xs text-slate-300">
               <button
+                id="live-watch-switch"
                 type="button"
                 role="switch"
-                aria-label="Live watch"
                 aria-checked={watchEnabled}
                 onClick={() => onToggleWatch(!watchEnabled)}
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition ${
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition ${
                   watchEnabled
                     ? 'border-emerald-400/50 bg-emerald-600'
                     : 'border-slate-700 bg-slate-800'
@@ -377,8 +377,10 @@ export function RootsView({
                   }`}
                 />
               </button>
-              Watch
-            </label>
+              <label htmlFor="live-watch-switch" className="cursor-pointer">
+                Watch
+              </label>
+            </div>
 
             {isScanning ? (
               <button

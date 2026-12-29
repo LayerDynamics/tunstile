@@ -48,11 +48,16 @@ export function FilterBar({ filters, providers, workspaces, onChange }: FilterBa
     const nextSince = patch.since !== undefined ? patch.since : sinceDraft;
     const nextUntil = patch.until !== undefined ? patch.until : untilDraft;
 
-    if (nextSince && nextUntil && nextSince > nextUntil) {
+    const isDateInvalid = Boolean(nextSince && nextUntil && nextSince > nextUntil);
+    if (isDateInvalid && patch.providerId === undefined && patch.workspaceId === undefined) {
       setRangeError('Since date cannot be after Until date (UTC).');
       return;
     }
-    setRangeError(null);
+    if (!isDateInvalid) {
+      setRangeError(null);
+    } else {
+      setRangeError('Since date cannot be after Until date (UTC).');
+    }
 
     const next: QueryFilters = {};
     const providerId = patch.providerId !== undefined ? patch.providerId : filters.providerId;
@@ -65,11 +70,16 @@ export function FilterBar({ filters, providers, workspaces, onChange }: FilterBa
 
     if (providerId) next.providerId = providerId;
     if (workspaceId) next.workspaceId = workspaceId;
-    if (nextSince) {
-      next.since = DATE_ONLY_RE.test(nextSince) ? `${nextSince}T00:00:00.000Z` : nextSince;
-    }
-    if (nextUntil) {
-      next.until = DATE_ONLY_RE.test(nextUntil) ? `${nextUntil}T23:59:59.999Z` : nextUntil;
+    if (!isDateInvalid) {
+      if (nextSince) {
+        next.since = DATE_ONLY_RE.test(nextSince) ? `${nextSince}T00:00:00.000Z` : nextSince;
+      }
+      if (nextUntil) {
+        next.until = DATE_ONLY_RE.test(nextUntil) ? `${nextUntil}T23:59:59.999Z` : nextUntil;
+      }
+    } else {
+      if (filters.since) next.since = filters.since;
+      if (filters.until) next.until = filters.until;
     }
     if (filters.rootId !== undefined) next.rootId = filters.rootId;
 

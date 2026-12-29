@@ -32,6 +32,7 @@ import {
   formatMetricResult,
   formatScanReports,
   formatStatus,
+  sanitizeTerminalCell,
 } from './format.js';
 
 export type OutputWriter = ((chunk: string) => void) | { write: (chunk: string) => unknown };
@@ -178,7 +179,9 @@ function deduplicateNestedRoots(roots: string[], writeErr: (s: string) => void):
     const covering = kept.find((parent) => candidate === parent || isNestedUnder(candidate, parent));
     if (covering !== undefined) {
       if (candidate !== covering) {
-        writeErr(`Skipping nested root ${candidate} (covered by ${covering}).\n`);
+        writeErr(
+          `Skipping nested root ${sanitizeTerminalCell(candidate)} (covered by ${sanitizeTerminalCell(covering)}).\n`,
+        );
       }
       continue;
     }
@@ -513,10 +516,12 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
                 writeOut(`${JSON.stringify({ type: 'watch_event', event: ev })}\n`);
               } else if (ev.type === 'error') {
                 writeErr(
-                  `[watch error] root=${ev.rootId} ${ev.relPath}: ${ev.message ?? 'unknown error'}\n`,
+                  `[watch error] root=${ev.rootId} ${sanitizeTerminalCell(ev.relPath)}: ${sanitizeTerminalCell(ev.message ?? 'unknown error')}\n`,
                 );
               } else {
-                writeOut(`[watch ${ev.type}] root=${ev.rootId} ${ev.relPath}\n`);
+                writeOut(
+                  `[watch ${sanitizeTerminalCell(ev.type)}] root=${ev.rootId} ${sanitizeTerminalCell(ev.relPath)}\n`,
+                );
               }
             });
             await waitForWatcherShutdown(watcher);
@@ -571,20 +576,21 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
     .action(async (opts: { json?: boolean }) => {
       await withReadOnlyOrEmptyStore((store, dbPath) => {
         const engine = new MetricsEngine(store);
-        const roots = store.listRoots();
-        const coverage = engine.query<AdapterCoverageMetric>('adapter_coverage').value;
-        const filesByCategory = engine.query<FilesByCategoryMetric>('files_by_category').value;
-        const outcomeRates = engine.query<OutcomeRatesMetric>('outcome_rates').value;
-        const recentScans = store.getLatestScanReports(20);
-
-        const payload = {
-          dbPath,
-          roots,
-          coverage,
-          filesByCategory,
-          outcomeRates,
-          recentScans,
-        };
+        const payload = engine.withReadSnapshot(() => {
+          const roots = store.listRoots();
+          const coverage = engine.query<AdapterCoverageMetric>('adapter_coverage').value;
+          const filesByCategory = engine.query<FilesByCategoryMetric>('files_by_category').value;
+          const outcomeRates = engine.query<OutcomeRatesMetric>('outcome_rates').value;
+          const recentScans = store.getLatestScanReports(20);
+          return {
+            dbPath,
+            roots,
+            coverage,
+            filesByCategory,
+            outcomeRates,
+            recentScans,
+          };
+        });
 
         if (opts.json) {
           writeOut(`${JSON.stringify(payload, null, 2)}\n`);
@@ -672,6 +678,13 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
           throw new CliError('--metric <name> is required when --format csv is used.', 2);
         }
 
+        if (view !== undefined && (format !== 'csv' || metricName !== 'token_usage_and_cost')) {
+          throw new CliError(
+            '--view is only supported with --format csv --metric token_usage_and_cost.',
+            2,
+          );
+        }
+
         if (opts.out !== undefined && opts.out.trim().length === 0) {
           throw new CliError('Invalid --out path: path must not be empty.', 2);
         }
@@ -690,7 +703,7 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
 
         if (opts.out !== undefined) {
           const outPath = writeFileAtomicallyNoFollow(opts.out, content);
-          writeOut(`Exported ${format} to ${outPath}\n`);
+          writeOut(`Exported ${format} to ${sanitizeTerminalCell(outPath)}\n`);
         } else {
           writeOut(content);
         }
@@ -737,11 +750,13 @@ export async function runCli(argv: string[], io?: CliIo): Promise<number> {
             throw new CliError(`Source root ID ${rootId} not found.`, 1);
           }
           store.removeRoot(rootId);
-          writeOut(`Removed root ${rootId} (${existing.path}) from ${openDbPath}\n`);
+          writeOut(
+            `Removed root ${rootId} (${sanitizeTerminalCell(existing.path)}) from ${sanitizeTerminalCell(openDbPath)}\n`,
+          );
           return;
         }
         store.purgeAll();
-        writeOut(`Purged all indexed telemetry from ${openDbPath}\n`);
+        writeOut(`Purged all indexed telemetry from ${sanitizeTerminalCell(openDbPath)}\n`);
       });
     });
 

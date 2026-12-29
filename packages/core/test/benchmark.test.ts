@@ -206,7 +206,12 @@ async function writeStressJsonlFile(filePath: string, targetBytes: number): Prom
         await writeBufferChunked(stream, batchBuf);
         written += batchBuf.length;
       } else {
-        const contentLen = Math.max(0, remaining - tailWrapperBytes);
+        if (remaining < tailWrapperBytes) {
+          throw new Error(
+            `Cannot emit exact tail for targetBytes=${targetBytes} (remaining=${remaining} < tailWrapperBytes=${tailWrapperBytes})`,
+          );
+        }
+        const contentLen = remaining - tailWrapperBytes;
         const line = JSON.stringify({
           type: 'response_item',
           timestamp: new Date(startTs + 119_000).toISOString(),

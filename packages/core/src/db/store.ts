@@ -84,6 +84,12 @@ export class IndexStore {
     this.readonly = options?.readonly === true;
 
     if (this.readonly) {
+      if (process.platform !== 'win32' && dbPath !== ':memory:') {
+        const stat = fs.lstatSync(dbPath);
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Refusing to open symlink database path: ${dbPath}`);
+        }
+      }
       this.db = new Database(dbPath, { readonly: true, fileMustExist: true });
       this.db.pragma('busy_timeout = 5000');
     } else {
@@ -712,7 +718,10 @@ export class IndexStore {
       `);
     })();
     this.db.exec('VACUUM');
-    this.db.pragma('wal_checkpoint(TRUNCATE)');
+    const cp = this.db.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy?: number }>;
+    if (Array.isArray(cp) && cp[0]?.busy === 1) {
+      throw new Error('WAL checkpoint was blocked by another reader during purge.');
+    }
     this.enforceDbPermissions();
   }
 

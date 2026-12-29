@@ -328,5 +328,54 @@ describe('security/redact', () => {
       expect(res.text).toBe(input);
       expect(res.text).toHaveLength(100);
     });
+
+    it('redacts unclosed triple-quoted TOML and unclosed quoted secret assignments', () => {
+      const tomlUnclosed = `api_key = """${'s'.repeat(200)}`;
+      const tomlRes = redactSecrets(tomlUnclosed, 512);
+      expect(tomlRes.text).toBe('api_key = """[REDACTED:SECRET]"""');
+      expect(tomlRes.redactedCount).toBe(1);
+
+      const jsonUnclosed = `{"password": "${'p'.repeat(200)}`;
+      const jsonRes = redactSecrets(jsonUnclosed, 512);
+      expect(jsonRes.text).toBe('{"password": "[REDACTED:SECRET]"');
+      expect(jsonRes.redactedCount).toBe(1);
+
+      // Already-redacted triple-quoted TOML must not re-increment redactedCount
+      const alreadyRedacted = 'api_key = """[REDACTED:SECRET]"""';
+      expect(redactSecrets(alreadyRedacted)).toEqual({ text: alreadyRedacted, redactedCount: 0 });
+    });
+
+    it('redacts JSON quoted secrets containing escaped quotes', () => {
+      const input = '{"password": "abc\\"defghijklmnopqrstuv"}';
+      const res = redactSecrets(input);
+      expect(res.text).toBe('{"password": "[REDACTED:SECRET]"}');
+      expect(res.redactedCount).toBe(1);
+    });
+
+    it('redacts full Cookie headers even when values contain quotes', () => {
+      const raw = 'Cookie: prefs="a"; session=secret123';
+      const res = redactSecrets(raw);
+      expect(res.text).toBe('Cookie: [REDACTED:COOKIE]');
+      expect(res.redactedCount).toBe(1);
+
+      const quoted = '{"Cookie": "prefs=\\"a\\"; session=secret123"}';
+      const quotedRes = redactSecrets(quoted);
+      expect(quotedRes.text).toBe('{"Cookie": "[REDACTED:COOKIE]"}');
+      expect(quotedRes.redactedCount).toBe(1);
+    });
+
+    it('catches a real PEM header sharing dashes with an immediately preceding fake marker', () => {
+      const input =
+        '-----BEGIN FOO-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----';
+      const res = redactSecrets(input);
+      expect(res.text).toBe('-----BEGIN FOO[REDACTED:PEM_KEY]');
+      expect(res.redactedCount).toBe(1);
+    });
+
+    it('redacts case-insensitive standalone bearer tokens', () => {
+      const res = redactSecrets('bearer AbCdEfGh12345678');
+      expect(res.text).toBe('Bearer [REDACTED:TOKEN]');
+      expect(res.redactedCount).toBe(1);
+    });
   });
 });

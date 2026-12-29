@@ -66,7 +66,7 @@ export function App() {
           setIsScanning(false);
           setScanProgress(null);
         }
-        if (event.relPath === 'worker_exit') {
+        if (event.relPath === 'worker_exit' || event.relPath === 'set_watch') {
           liveWatchEventRef.current = true;
           setWatchEnabled(false);
         }
@@ -104,7 +104,6 @@ export function App() {
       const applied = await window.turnstile.watch.set(enabled);
       setWatchEnabled(applied);
     } catch (err) {
-      setWatchEnabled(false);
       setWorkerError({
         source: 'ipc',
         message: err instanceof Error ? err.message : String(err),

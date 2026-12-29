@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import {
   createDefaultRegistry,
   discoverAgentRoots,
-  enforceSecureFilePermissions,
   exportMetricsCsv,
   exportMetricsJson,
   getDefaultDbPath,
@@ -146,6 +145,15 @@ function sanitizeListParseFailuresFilters(input: unknown): ListParseFailuresFilt
     throw new Error('Invalid parse failures filters.');
   }
   const filters: ListParseFailuresFilters = {};
+  if (input.providerId !== undefined) {
+    if (typeof input.providerId !== 'string') {
+      throw new Error('Invalid providerId filter.');
+    }
+    const trimmed = input.providerId.trim();
+    if (trimmed.length > 0) {
+      filters.providerId = trimmed;
+    }
+  }
   if (input.rootId !== undefined) {
     filters.rootId = assertPositiveSafeInteger(input.rootId, 'rootId filter');
   }
@@ -189,9 +197,9 @@ async function writeFileAtomicSecure(filePath: string, content: string): Promise
   try {
     handle = await fs.promises.open(tempPath, flags, 0o600);
     await handle.writeFile(content, { encoding: 'utf8' });
+    await handle.chmod(0o600);
     await handle.close();
     handle = null;
-    enforceSecureFilePermissions(tempPath);
     await fs.promises.rename(tempPath, filePath);
   } catch (error) {
     if (handle) {
@@ -287,7 +295,9 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
           broadcast(IPC_CHANNELS.WATCH_UPDATE, event.event);
           break;
         case 'error':
-          if (event.context !== 'set_watch') {
+          if (event.context === 'set_watch') {
+            watchEnabled = false;
+          } else {
             isScanning = false;
           }
           broadcast(IPC_CHANNELS.WATCH_UPDATE, {
@@ -372,10 +382,17 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
     handler: (...args: Args) => Result | Promise<Result>,
   ): void => {
     ipcMain.handle(channel, async (event, ...args) => {
-      const senderUrl = (event as { senderFrame?: { url?: unknown } } | undefined)?.senderFrame
-        ?.url;
-      if (typeof senderUrl === 'string' && senderUrl.length > 0 && !isTrustedSender(senderUrl)) {
-        throw new Error(`Untrusted IPC sender URL: ${senderUrl}`);
+      const ev = event as
+        | { senderFrame?: { url?: unknown }; sender?: { mainFrame?: unknown } }
+        | undefined;
+      const senderFrame = ev?.senderFrame;
+      const mainFrame = ev?.sender?.mainFrame;
+      if (mainFrame !== undefined && senderFrame !== mainFrame) {
+        throw new Error('Untrusted IPC sender frame.');
+      }
+      const senderUrl = senderFrame?.url;
+      if (typeof senderUrl !== 'string' || senderUrl.length === 0 || !isTrustedSender(senderUrl)) {
+        throw new Error(`Untrusted IPC sender URL: ${String(senderUrl ?? '')}`);
       }
       return handler(...(args as Args));
     });
@@ -597,11 +614,13 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
     }
     const format = rawOptions.format;
     const filters = sanitizeQueryFilters(rawOptions.filters);
+    let explicitMetric: MetricName | undefined;
     let metric: MetricName = 'sessions_per_day';
     if (rawOptions.metric !== undefined) {
       if (typeof rawOptions.metric !== 'string' || !isValidMetricName(rawOptions.metric)) {
         throw new Error(`Unknown metric: "${String(rawOptions.metric)}".`);
       }
+      explicitMetric = rawOptions.metric;
       metric = rawOptions.metric;
     }
     let view: 'byModel' | 'byDay' | undefined;
@@ -609,12 +628,21 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
       if (rawOptions.view !== 'byModel' && rawOptions.view !== 'byDay') {
         throw new Error(`Invalid export view: "${String(rawOptions.view)}".`);
       }
+      if (format !== 'csv' || metric !== 'token_usage_and_cost') {
+        throw new Error(
+          'Export view is only supported when format is "csv" and metric is "token_usage_and_cost".',
+        );
+      }
       view = rawOptions.view;
     }
 
     const win = options.getMainWindow();
     const defaultName =
-      format === 'csv' ? `turnstile-${metric}.csv` : 'turnstile-metrics.json';
+      format === 'csv'
+        ? `turnstile-${metric}.csv`
+        : explicitMetric
+          ? `turnstile-${explicitMetric}.json`
+          : 'turnstile-metrics.json';
     const dialogOpts: Electron.SaveDialogOptions = {
       title: 'Export Turnstile metrics',
       defaultPath: defaultName,
@@ -635,7 +663,7 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
     const content =
       format === 'csv'
         ? exportMetricsCsv(engine, metric, filters, view ? { view } : undefined)
-        : exportMetricsJson(engine, filters);
+        : exportMetricsJson(engine, filters, explicitMetric);
 
     await writeFileAtomicSecure(result.filePath, content);
     return { saved: true, path: result.filePath };
@@ -663,13 +691,14 @@ export function registerIpcHandlers(options: RegisterIpcOptions): IpcController 
         return;
       }
       disposed = true;
+      removeAllHandlers();
       try {
+        await lifecycleQueue.catch(() => undefined);
         await killWorkerAndWait();
       } finally {
         intentionalKills.clear();
         isScanning = false;
         store.cancelRunningScanRuns();
-        removeAllHandlers();
         store.close();
       }
     },

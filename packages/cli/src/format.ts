@@ -29,7 +29,7 @@ const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)
 const WHITESPACE_CONTROL_RE = /[\r\n\t]/g;
 const OTHER_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g;
 
-function sanitizeTerminalCell(value: string): string {
+export function sanitizeTerminalCell(value: string): string {
   return value
     .replace(ANSI_ESCAPE_RE, '')
     .replace(WHITESPACE_CONTROL_RE, ' ')
@@ -153,24 +153,27 @@ export function formatDiscovery(
   roots: readonly string[],
   added?: readonly SourceRootRecord[],
 ): string {
+  const safeParent = sanitizeTerminalCell(parentDir);
   if (roots.length === 0) {
-    return `No agent roots discovered under ${parentDir}.`;
+    return `No agent roots discovered under ${safeParent}.`;
   }
   if (added !== undefined && added.length === 0) {
-    const lines = [`Discovered ${roots.length} root(s) under ${parentDir} (0 newly registered):`];
+    const lines = [`Discovered ${roots.length} root(s) under ${safeParent} (0 newly registered):`];
     for (const rootPath of roots) {
-      lines.push(`  - ${rootPath}`);
+      lines.push(`  - ${sanitizeTerminalCell(rootPath)}`);
     }
     return lines.join('\n');
   }
-  const lines = [`Discovered ${roots.length} root(s) under ${parentDir}:`];
+  const lines = [`Discovered ${roots.length} root(s) under ${safeParent}:`];
   if (added && added.length > 0) {
     for (const root of added) {
-      lines.push(`  + [${root.id}] ${root.path} (${root.providerId})`);
+      lines.push(
+        `  + [${root.id}] ${sanitizeTerminalCell(root.path)} (${sanitizeTerminalCell(root.providerId)})`,
+      );
     }
   } else {
     for (const rootPath of roots) {
-      lines.push(`  - ${rootPath}`);
+      lines.push(`  - ${sanitizeTerminalCell(rootPath)}`);
     }
   }
   return lines.join('\n');
@@ -180,7 +183,7 @@ export function formatDiscovery(
  * Formats the overall Turnstile index status summary.
  */
 export function formatStatus(status: StatusViewData): string {
-  const sections: string[] = [`Database: ${status.dbPath}`];
+  const sections: string[] = [`Database: ${sanitizeTerminalCell(status.dbPath)}`];
 
   sections.push('');
   sections.push(`Roots (${status.roots.length}):`);

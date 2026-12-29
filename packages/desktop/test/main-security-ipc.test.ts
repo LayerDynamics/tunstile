@@ -376,7 +376,10 @@ describe('main/ipc handlers', () => {
     if (!handler) {
       throw new Error(`Missing handler for ${channel}`);
     }
-    return (await handler({}, ...args)) as T;
+    return (await handler(
+      { senderFrame: { url: pathToFileURL(ENTRY_HTML).href } },
+      ...args,
+    )) as T;
   };
 
   const invokeWithEvent = async <T = unknown>(
@@ -438,7 +441,22 @@ describe('main/ipc handlers', () => {
     expect(registered).toEqual(handleChannels);
   });
 
-  it('rejects untrusted senderFrame URLs and allows trusted entry URL', async () => {
+  it('rejects missing, empty, subframe, and untrusted senderFrame URLs and allows trusted entry URL', async () => {
+    await expect(invokeWithEvent({}, IPC_CHANNELS.ROOTS_LIST)).rejects.toThrow(
+      /Untrusted IPC sender URL/,
+    );
+    await expect(
+      invokeWithEvent({ senderFrame: { url: '' } }, IPC_CHANNELS.ROOTS_LIST),
+    ).rejects.toThrow(/Untrusted IPC sender URL/);
+    await expect(
+      invokeWithEvent(
+        {
+          senderFrame: { url: pathToFileURL(ENTRY_HTML).href },
+          sender: { mainFrame: {} },
+        },
+        IPC_CHANNELS.ROOTS_LIST,
+      ),
+    ).rejects.toThrow(/Untrusted IPC sender frame/);
     await expect(
       invokeWithEvent(
         { senderFrame: { url: 'https://evil.example/payload.html' } },
@@ -650,7 +668,7 @@ describe('main/ipc handlers', () => {
     }
   });
 
-  it('disposeAsync waits for worker exit before closing store and removing handlers', async () => {
+  it('disposeAsync removes handlers immediately, drains lifecycleQueue, and waits for worker exit before closing store', async () => {
     await invoke(IPC_CHANNELS.ROOTS_ADD, FIXTURE_DIR);
     electronMocks.setAutoExitOnKill(false);
     await invoke(IPC_CHANNELS.WATCH_SET, true);
@@ -660,15 +678,15 @@ describe('main/ipc handlers', () => {
     const disposePromise = controller.disposeAsync().then(() => {
       resolved = true;
     });
+    expect(electronMocks.ipcMain.removeHandler).toHaveBeenCalled();
+    await Promise.resolve();
     await Promise.resolve();
     expect(w.kill).toHaveBeenCalledTimes(1);
     expect(resolved).toBe(false);
-    expect(electronMocks.ipcMain.removeHandler).not.toHaveBeenCalled();
 
     w.emit('exit', 0);
     await disposePromise;
     expect(resolved).toBe(true);
-    expect(electronMocks.ipcMain.removeHandler).toHaveBeenCalled();
   });
 
   it('validates ISO date filters, outcomes, and saves atomic 0o600 symlink-safe exports', async () => {
