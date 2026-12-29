@@ -3,7 +3,7 @@
 **Spec:** [SPEC-1-turnstile.md](../specs/SPEC-1-turnstile.md)
 **Plan:** [PLAN-1-turnstile-v1.md](./PLAN-1-turnstile-v1.md)
 **Branch:** `feat/turnstile-v1`
-**Last Updated:** 2026-12-29
+**Last Updated:** 2026-12-29 (Final whole-branch review & fix wave `0ed627f` approved)
 
 ---
 
@@ -46,3 +46,4 @@
 | 2026-12-29 | `better-sqlite3` with WAL mode & `@electron/rebuild` | Confirmed by user | Re-plan to `node:sqlite` if ABI fails |
 | 2026-12-29 | Pin `better-sqlite3@^13.2.0` | `11.x` fails to compile on Node v26.13.1 V8 headers | Check Electron 35+ ABI in Task 8/10 |
 | 2026-12-29 | OQ-7 resolved: stay pure Node.js | Benchmarks pass all NFR targets (`81.44 MiB/s`, `1566.23 ms` 100k rescan, `302.42 MiB` RSS) | Revisit only if real workloads exceed targets |
+| 2026-12-29 | Final review fix wave (`0ed627f`) | Fixed 4 Must-Fix items + 8 deferred minors (bounded `getSessionDetail`, serialized worker scans, `ROOTS_REMOVE` race, truncated PEM redaction) | Verified by scoped re-review (12/12 addressed, 0 new breakage) |
