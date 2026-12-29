@@ -14,6 +14,8 @@ import type {
 import { hashFileStream, walkRoot } from './walker.js';
 
 const PROGRESS_INTERVAL_MS = 100;
+const MAX_WARNING_ITEMS = 20;
+const MAX_WARNING_CHARS = 512;
 
 export interface ScanRootOptions {
   full?: boolean;
@@ -66,7 +68,7 @@ export class ScanOrchestrator {
       mtimeMs: number;
     },
     deferIfMissingHistorySession: boolean,
-  ): ExtractedFileBundle | 'defer' {
+  ): { bundle: ExtractedFileBundle; stubIds: string[] } | 'defer' {
     const sessionsInChunk = new Set(chunk.sessions.map((s) => s.id));
     const hasSession = (id: string): boolean => sessionsInChunk.has(id) || this.sessionExists(id);
 
@@ -124,10 +126,11 @@ export class ScanOrchestrator {
     }
 
     if (stubIds.size === 0 && !hasMissingHistorySession) {
-      return chunk;
+      return { bundle: chunk, stubIds: [] };
     }
 
-    const stubSessions: SessionRecord[] = Array.from(stubIds, (id) => ({
+    const stubIdList = Array.from(stubIds);
+    const stubSessions: SessionRecord[] = stubIdList.map((id) => ({
       id,
       fileId: meta.fileId,
       rootId: meta.rootId,
@@ -143,9 +146,12 @@ export class ScanOrchestrator {
     }));
 
     return {
-      ...chunk,
-      sessions: stubSessions.length > 0 ? [...stubSessions, ...chunk.sessions] : chunk.sessions,
-      events,
+      bundle: {
+        ...chunk,
+        sessions: stubSessions.length > 0 ? [...stubSessions, ...chunk.sessions] : chunk.sessions,
+        events,
+      },
+      stubIds: stubIdList,
     };
   }
 
@@ -224,10 +230,28 @@ export class ScanOrchestrator {
     };
 
     let fileExcerpt: string | null = null;
+    const stubbedSessionIds = new Set<string>();
+    const realSessionIds = new Set<string>();
+    const warnings: string[] = [];
+    const seenWarnings = new Set<string>();
 
     try {
       for await (const chunk of adapter.parse(input)) {
         signal?.throwIfAborted();
+        for (const session of chunk.sessions) {
+          realSessionIds.add(session.id);
+        }
+        if (chunk.warnings && chunk.warnings.length > 0) {
+          for (const warning of chunk.warnings) {
+            if (warnings.length >= MAX_WARNING_ITEMS) {
+              break;
+            }
+            if (!seenWarnings.has(warning)) {
+              seenWarnings.add(warning);
+              warnings.push(warning);
+            }
+          }
+        }
         const prepared = this.prepareChunkForInsert(
           chunk,
           { fileId, rootId, providerId: provider.id, mtimeMs: entry.mtimeMs },
@@ -238,11 +262,39 @@ export class ScanOrchestrator {
           this.store.deleteFilesByRelPaths(rootId, [entry.relPath]);
           return 'deferred';
         }
-        if (prepared.fileExcerpt !== undefined) {
-          fileExcerpt = prepared.fileExcerpt;
+        for (const id of prepared.stubIds) {
+          stubbedSessionIds.add(id);
         }
-        this.store.appendFileExtractedChunk(fileId, prepared);
+        if (prepared.bundle.fileExcerpt !== undefined) {
+          fileExcerpt = prepared.bundle.fileExcerpt;
+        }
+        this.store.appendFileExtractedChunk(fileId, prepared.bundle);
       }
+
+      const unresolvedSessionIds = Array.from(stubbedSessionIds).filter(
+        (id) => !realSessionIds.has(id),
+      );
+      if (unresolvedSessionIds.length > 0) {
+        throw new Error(
+          `Unresolved session reference(s) without SessionRecord: ${unresolvedSessionIds.join(', ')}`,
+        );
+      }
+
+      if (warnings.length > 0) {
+        const joined = warnings.join('; ');
+        const warningSummary =
+          joined.length > MAX_WARNING_CHARS
+            ? `${joined.slice(0, MAX_WARNING_CHARS - 1)}…`
+            : joined;
+        this.store.upsertFileMeta({
+          ...fileMetaBase,
+          parseStatus: targetStatus,
+          parseError: warningSummary,
+          excerpt: fileExcerpt,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
       return targetStatus;
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -293,6 +345,7 @@ export class ScanOrchestrator {
     let lastProgressEmitMs = 0;
 
     const seenRelPaths = new Set<string>();
+    const unreadablePrefixes: string[] = [];
     const deferredFiles: Array<{
       entry: { absPath: string; relPath: string; size: number; mtimeMs: number };
       hash: string;
@@ -347,10 +400,14 @@ export class ScanOrchestrator {
         if (entry.error !== undefined) {
           if (entry.relPath === '') {
             rootUnreadable = true;
-          } else {
-            filesSeen += 1;
-            seenRelPaths.add(entry.relPath);
+            filesFailed += 1;
+            emitProgress('');
+            continue;
           }
+          const prefix = entry.relPath.replace(/\/+$/, '');
+          unreadablePrefixes.push(prefix);
+          filesSeen += 1;
+          seenRelPaths.add(entry.relPath);
           this.upsertFailedFile(
             root.id,
             provider,
@@ -464,7 +521,13 @@ export class ScanOrchestrator {
 
       if (!rootUnreadable) {
         const existingPaths = this.store.listFilePathsForRoot(root.id);
-        const stalePaths = existingPaths.filter((p) => !seenRelPaths.has(p));
+        const isUnderUnreadable = (relPath: string): boolean =>
+          unreadablePrefixes.some(
+            (prefix) => relPath === prefix || relPath.startsWith(`${prefix}/`),
+          );
+        const stalePaths = existingPaths.filter(
+          (p) => !seenRelPaths.has(p) && !isUnderUnreadable(p),
+        );
         if (stalePaths.length > 0) {
           filesDeleted = this.store.deleteFilesByRelPaths(root.id, stalePaths);
         }

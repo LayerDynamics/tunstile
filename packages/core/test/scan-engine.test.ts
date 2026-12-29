@@ -534,4 +534,200 @@ describe('scanner/ScanOrchestrator', () => {
         .all(),
     ).toEqual(['large1', null]);
   });
+
+  it('fails cleanly without leaving phantom sessions when an adapter never emits a real SessionRecord', async () => {
+    const rootDir = makeTempRoot(false);
+    fs.writeFileSync(path.join(rootDir, 'bad.jsonl'), '{"ok":true}\n');
+
+    const badAdapter: ProviderAdapter = {
+      id: 'bad-sess',
+      name: 'Bad Session Adapter',
+      folderSignature: 'bad.jsonl',
+      schemaVersion: '1.0.0',
+      async detect(p: string) {
+        return fs.existsSync(path.join(p, 'bad.jsonl'));
+      },
+      classify(): FileCategory {
+        return 'sessions';
+      },
+      canParse(rel: string) {
+        return rel === 'bad.jsonl';
+      },
+      async *parse(file: AdapterFileInput): AsyncGenerator<ExtractedFileBundle> {
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [
+            {
+              fileId: file.fileId,
+              sessionId: 'phantom-sess',
+              ordinal: 0,
+              timestamp: '2026-12-29T10:00:00.000Z',
+              type: 'message',
+              payloadExcerpt: 'orphan event',
+            },
+          ],
+          toolCalls: [
+            {
+              fileId: file.fileId,
+              eventId: null,
+              sessionId: 'phantom-sess',
+              callId: 'c1',
+              toolName: 'bash',
+              startedAt: '2026-12-29T10:00:00.000Z',
+              endedAt: '2026-12-29T10:00:01.000Z',
+              durationMs: 1000,
+              exitStatus: 0,
+              isError: false,
+              isRetry: false,
+            },
+          ],
+          artifacts: [],
+          usage: [],
+        };
+      },
+    };
+
+    const registry = new AdapterRegistry();
+    registry.register(badAdapter);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, registry);
+    const report = await orchestrator.scanRoot(rootDir);
+
+    expect(report.status).toBe('completed');
+    expect(report.filesSeen).toBe(1);
+    expect(report.filesParsed).toBe(0);
+    expect(report.filesFailed).toBe(1);
+
+    const db = store.getRawDb();
+    const fileRow = db
+      .prepare('SELECT parse_status AS parseStatus, parse_error AS parseError FROM files WHERE rel_path = ?')
+      .get('bad.jsonl') as { parseStatus: string; parseError: string };
+    expect(fileRow.parseStatus).toBe('failed');
+    expect(fileRow.parseError).toContain('phantom-sess');
+    expect(db.prepare('SELECT COUNT(*) FROM sessions WHERE id = ?').pluck().get('phantom-sess')).toBe(
+      0,
+    );
+    expect(db.prepare('SELECT COUNT(*) FROM events').pluck().get()).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) FROM tool_calls').pluck().get()).toBe(0);
+  });
+
+  it('preserves indexed descendants beneath an unreadable subdirectory without inserting a root error row', async () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const rootDir = makeTempRoot();
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, makeRegistry());
+
+    await orchestrator.scanRoot(rootDir);
+    const root = store.getRootByPath(path.resolve(rootDir))!;
+    const beforeRollouts = store
+      .listFilePathsForRoot(root.id)
+      .filter((p) => p.startsWith('sessions/2026/12/28/'));
+    expect(beforeRollouts.length).toBe(2);
+
+    // Lock the nested sessions subdirectory AND delete an unrelated file outside it
+    const lockedSubdir = path.join(rootDir, 'sessions/2026/12/28');
+    fs.chmodSync(lockedSubdir, 0o000);
+    readOnlyDirs.push(lockedSubdir);
+    fs.rmSync(path.join(rootDir, 'unknown.bin'));
+
+    const rescan = await orchestrator.scanRoot(rootDir);
+    expect(rescan.status).toBe('completed');
+    expect(rescan.filesFailed).toBeGreaterThanOrEqual(1);
+    expect(rescan.filesDeleted).toBe(1);
+
+    const afterPaths = store.listFilePathsForRoot(root.id);
+    for (const rollout of beforeRollouts) {
+      expect(afterPaths).toContain(rollout);
+    }
+    expect(afterPaths).not.toContain('unknown.bin');
+
+    // Locking the root itself must not create a bogus rel_path = '' row
+    const emptyRoot = makeTempRoot(false);
+    fs.writeFileSync(path.join(emptyRoot, 'config.toml'), 'model = "gpt-5"\n');
+    const emptyStore = openStore();
+    const emptyOrchestrator = new ScanOrchestrator(emptyStore, makeRegistry());
+    await emptyOrchestrator.scanRoot(emptyRoot);
+
+    fs.chmodSync(emptyRoot, 0o000);
+    readOnlyDirs.push(emptyRoot);
+
+    const lockedRootReport = await emptyOrchestrator.scanRoot(emptyRoot);
+    expect(lockedRootReport.status).toBe('completed');
+    expect(lockedRootReport.filesFailed).toBe(1);
+    expect(lockedRootReport.filesDeleted).toBe(0);
+    const db = emptyStore.getRawDb();
+    expect(db.prepare("SELECT COUNT(*) FROM files WHERE rel_path = ''").pluck().get()).toBe(0);
+  });
+
+  it('persists bounded deduplicated chunk warnings into files.parse_error while keeping parse_status parsed', async () => {
+    const rootDir = makeTempRoot(false);
+    fs.writeFileSync(path.join(rootDir, 'warn.log'), 'line 1\n');
+
+    const longWarning = `line 99: ${'x'.repeat(600)}`;
+    const warningAdapter: ProviderAdapter = {
+      id: 'warn-adapter',
+      name: 'Warning Adapter',
+      folderSignature: 'warn.log',
+      schemaVersion: '1.0.0',
+      async detect(p: string) {
+        return fs.existsSync(path.join(p, 'warn.log'));
+      },
+      classify(): FileCategory {
+        return 'logs';
+      },
+      canParse(rel: string) {
+        return rel === 'warn.log';
+      },
+      async *parse(): AsyncGenerator<ExtractedFileBundle> {
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          fileExcerpt: 'kept excerpt',
+          warnings: ['line 1: minor warning', 'line 1: minor warning'],
+        };
+        yield {
+          workspaces: [],
+          sessions: [],
+          events: [],
+          toolCalls: [],
+          artifacts: [],
+          usage: [],
+          warnings: [longWarning],
+        };
+      },
+    };
+
+    const registry = new AdapterRegistry();
+    registry.register(warningAdapter);
+    const store = openStore();
+    const orchestrator = new ScanOrchestrator(store, registry);
+    const report = await orchestrator.scanRoot(rootDir);
+
+    expect(report.status).toBe('completed');
+    expect(report.filesParsed).toBe(1);
+    expect(report.filesFailed).toBe(0);
+
+    const db = store.getRawDb();
+    const row = db
+      .prepare(
+        'SELECT parse_status AS parseStatus, parse_error AS parseError, excerpt FROM files WHERE rel_path = ?',
+      )
+      .get('warn.log') as { parseStatus: string; parseError: string | null; excerpt: string | null };
+    expect(row.parseStatus).toBe('parsed');
+    expect(row.excerpt).toBe('kept excerpt');
+    expect(row.parseError).not.toBeNull();
+    expect(row.parseError!.length).toBeLessThanOrEqual(512);
+    expect(row.parseError).toContain('line 1: minor warning');
+    // Deduplicated: should appear only once
+    expect(row.parseError!.split('line 1: minor warning').length - 1).toBe(1);
+    expect(row.parseError!.endsWith('…')).toBe(true);
+  });
 });
