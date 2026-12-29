@@ -11,3 +11,5 @@ export * from './adapters/jsonl-stream.js';
 export * from './adapters/generic.js';
 export * from './adapters/registry.js';
 export * from './adapters/codex.js';
+export * from './metrics/engine.js';
+export * from './export/exporter.js';
